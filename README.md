@@ -1,0 +1,244 @@
+# World Lens
+
+For the Java APK and the current laptop setup, start with [Android and backend setup](ANDROID_SETUP.md). Use the CUDA-enabled Windows dependencies for this laptop.
+
+A VS Code project for **“An AI That Describes the World Out Loud”**, Multimedia Database and Image Processing, 2026–2027.
+
+Run the Python server on a laptop. Open the mobile web interface on a phone or laptop, choose a camera, ask a question, and inspect the evidence in the dashboard. This is a classroom prototype, not a mobility or navigation safety system.
+
+## Local assistance update
+
+Continuous English obstacle alerts, camera-relative positions, IoU tracking/cooldowns and grounded safety-question observations are implemented. See [staged PowerShell commands, measured results and physical phone checklist](docs/ASSISTANCE_STAGES.md). The existing Python 3.10.7 environment was retained and tested; do not recreate it or overwrite your working `.env`. No distance estimates or route-safety guarantees are provided.
+
+## Start here: Windows + VS Code
+
+Use Python **3.12** (64-bit) and the VS Code Python extension. Extract the ZIP, then **File → Open Folder → multiproj**. All commands below run in that folder's VS Code terminal. These commands do not require activating a virtual environment or changing PowerShell execution policy.
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
+.\.venv\Scripts\python.exe -m pip install -r requirements-vision.txt
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
+.\.venv\Scripts\python.exe scripts/setup_models.py
+.\.venv\Scripts\python.exe run.py
+```
+
+Model download is a one-time operation. It downloads approximately 600 MB for multilingual search. YOLOv8n weights and the eight COCO8 sample images are already included in the ZIP. `setup_models.py` can download YOLO weights if you clone the Git repository instead.
+
+Open **http://127.0.0.1:8000**. Enter the access code printed in the terminal. Press **Start camera**. Open **http://127.0.0.1:8000/dashboard** in another tab. Select the camera device in the dashboard dropdown.
+
+For a smaller installation that runs before model setup, install `requirements.txt`. The dashboard reports which features are unavailable. Without the vision packages, object detection and semantic search are unavailable; keyword search and installed Tesseract OCR still work.
+
+In VS Code, use **Python: Select Interpreter** and select `.venv`. The supplied launch profiles support laptop HTTP and phone HTTPS. Do not use Live Server or open the HTML file directly: the Python server hosts both the interface and API.
+
+### macOS / Linux
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-vision.txt
+cp .env.example .env
+python scripts/setup_models.py
+python run.py
+```
+
+On Linux CPU-only machines, installing CPU PyTorch first as shown in the Windows sequence can avoid large CUDA dependency downloads. A GPU is optional. Model speed and memory usage depend on the laptop.
+
+## OCR installation
+
+`pytesseract` is a Python wrapper. Install the **Tesseract executable** separately, plus `eng`, `fra`, and `ara` language data.
+
+- Windows: use an installer linked from https://tesseract-ocr.github.io/tessdoc/Installation.html. Select English, French and Arabic language data. If Tesseract is not on PATH, set `TESSERACT_CMD=C:\Program Files\Tesseract-OCR\tesseract.exe` in `.env`.
+- Ubuntu/Debian: `sudo apt install tesseract-ocr tesseract-ocr-eng tesseract-ocr-fra tesseract-ocr-ara`
+- macOS with Homebrew: `brew install tesseract tesseract-lang`
+
+Check `tesseract --list-langs`. Missing languages appear in the session's OCR status as only the languages actually available. Restart the server after changing installations or `.env`.
+
+## Phone setup: HTTPS on the same Wi-Fi
+
+Camera permission requires a secure browser context. Laptop `localhost` works over HTTP. A phone visiting an HTTP LAN IP does not receive the localhost exception. Use a **trusted HTTPS certificate**.
+
+1. Put laptop and phone on the same normal Wi-Fi, not an isolated guest network. Find the laptop's IPv4 address with `ipconfig` on Windows. The example below uses `192.168.1.20`; replace it with yours.
+2. Install `mkcert` from https://github.com/FiloSottile/mkcert. On Windows, the official README lists supported installation methods and release binaries.
+3. Create the certificate in the project folder:
+
+```powershell
+mkdir certs
+mkcert -install
+mkcert -cert-file certs/cert.pem -key-file certs/key.pem localhost 127.0.0.1 192.168.1.20
+mkcert -CAROOT
+```
+
+4. The last command prints the CA directory. Transfer **only `rootCA.pem`** to your own phone and install it as a trusted certificate. Never share `rootCA-key.pem` or `certs/key.pem`.
+   - iPhone: install the downloaded profile, then enable full trust under Settings → General → About → Certificate Trust Settings. Use Safari.
+   - Android: install the CA certificate using your device's security/certificate settings. Menu names and managed-device restrictions vary. Use Chrome and verify the page loads without a certificate warning.
+   - Follow mkcert's mobile instructions if your OS presents different prompts. Remove the test CA when you no longer need it.
+5. Start HTTPS:
+
+```powershell
+.\.venv\Scripts\python.exe run.py --host 0.0.0.0 --cert certs/cert.pem --key certs/key.pem
+```
+
+6. On the phone, open **https://192.168.1.20:8000**, enter the terminal's access code, allow camera access, and press **Start camera**. On the laptop use **https://localhost:8000/dashboard**.
+7. Allow the Python application through your firewall on **private networks**. WebRTC uses UDP in addition to the HTTPS port. If the page loads but video does not, check firewall rules, VPNs, Wi-Fi client isolation and the selected device.
+
+Switch front/back uses exact facing constraints and releases the current camera first. A camera dropdown gives an additional device-selection path. A laptop with only one webcam cannot produce a rear camera. Phones may expose multiple lenses; test the actual selected camera. Only one camera streams per browser tab.
+
+**An HTTPS tunnel by itself does not relay WebRTC media.** For different networks, configure a TURN service in `ICE_SERVERS` for both browser and server (the app distributes this configuration). Keep this demo on the same Wi-Fi unless you have tested TURN. No TURN account or public hosting is included.
+
+## Enable visual AI answers
+
+Without a vision-language model, the app gives explicitly labelled OCR/object observations and says it cannot fully answer the question. It does not pretend to perform visual reasoning.
+
+### Local option: Ollama, no API key
+
+Install Ollama from https://ollama.com and fetch a vision-capable model:
+
+```bash
+ollama pull gemma3:4b
+```
+
+Keep Ollama running. Set these values in `.env` and restart World Lens:
+
+```dotenv
+VLM_BASE_URL=http://127.0.0.1:11434/v1
+VLM_MODEL=gemma3:4b
+VLM_API_KEY=
+ALLOW_REMOTE_AI=false
+```
+
+Gemma 3 **4B** accepts images; its smaller 1B/270M variants are text-only. The model download is several GB, and additional RAM is needed for inference. CPU generation can be slow; use a capable GPU or a hosted endpoint if necessary. This integration uses the OpenAI-compatible chat-completions format, not an OpenAI-specific dependency. Local Ollama generation has not been executed in the supplied test environment.
+
+### Hosted option: your image-capable endpoint
+
+For example, use Hugging Face Inference Providers with an available vision model that your account can access:
+
+```dotenv
+VLM_BASE_URL=https://router.huggingface.co/v1
+VLM_MODEL=YOUR_AVAILABLE_VISION_MODEL_ID
+VLM_API_KEY=YOUR_TOKEN
+ALLOW_REMOTE_AI=true
+```
+
+Select the model from the provider's current supported list. Your original hard-coded Gemma endpoint was replaced with configuration because hosted availability varies. Remote mode sends the question and up to three selected frames to that provider. Tokens stay on the server. Accounts may have quotas or costs. No credential is included, and no hosted generation has been claimed as tested.
+
+The app requests a structured JSON answer with an uncertainty flag. Unsupported, malformed or failed model responses fall back visibly to local evidence. The uncertainty flag is a model assessment, not a probability of correctness. The prompt and conservative multilingual safety filter reduce risk but do not make a generative model reliable for navigation.
+
+## Camera, speech and memory
+
+- **Live view:** only a recent, clear frame from the currently active selected device. A stopped camera, stale frame, or latest blurry/exposed frame produces uncertainty.
+- **Recent frames:** up to three latest retained frames from that device.
+- **Search memory:** multilingual text embeddings over OCR and object labels plus keyword overlap. Time bounds are available on the dashboard. Empty or weak search results produce uncertainty.
+- **Speech:** English, French or Arabic recognition and output when the browser/OS supports them. Voice input may use the browser vendor's online service. The transcript is editable before submission. Typed input always works. Install system voices for the languages you need.
+- **Privacy:** a shared demo access code protects the API, previews and stored images. Everyone with that code can inspect the team's devices; this is not multi-user authorization. Cookies expire after 12 hours and are invalidated on restart/logout.
+- **Retention:** frames and question history expire after 10 minutes by default. The cleanup task runs every 30 seconds, with physical deletion delayed while an answer is using evidence. `MAX_FRAMES` caps stored frames. Downloaded source datasets and exported JSON files are outside automatic retention.
+- **Delete history:** stops the selected stream, deletes its retained images/questions and invalidates queued frames. The user must restart that camera to record again.
+
+## Dataset included and recommended evaluation
+
+The ZIP contains **COCO8**, eight annotated COCO images maintained by Ultralytics. It is a small integration/smoke-test dataset, **not an accuracy benchmark**. Its train/val folders do not establish held-out evaluation for a pretrained COCO detector.
+
+1. Open `/dashboard`, use **Try a dataset image**, and select an image from `datasets/coco8/images/train` or `val`.
+2. Choose device `dataset`, set question scope to **Recent frames**, then ask about it.
+3. Batch import with the live server running:
+
+```powershell
+.\.venv\Scripts\python.exe scripts/import_dataset.py datasets/coco8/images --limit 8
+```
+
+The script prompts for the server code and imports through the real API. With HTTPS use `--url https://localhost:8000` and configure your Python trust store for the CA if necessary; do not disable certificate verification. To re-download the sample:
+
+```powershell
+.\.venv\Scripts\python.exe scripts/download_dataset.py
+```
+
+For your graded tests, add:
+
+- **COCO 2017 validation** images and annotations: https://cocodataset.org/#download. Choose and document a fixed sample, e.g. 50–100 images. Keep it separate from any fine-tuning.
+- **TextVQA validation**: https://textvqa.org/dataset/. It contains questions and reference answers about text in images. Its questions are English, so use your own consented French/Arabic sign images to evaluate those languages.
+- **Your own phone/laptop test scenes:** signs, labels, an empty view, motion blur, dim light, repeated scenes, several cameras and two simultaneous devices. Do not collect face identities.
+
+See `docs/DATASETS.md`, `docs/evaluation-cases.example.json` and `docs/DEMO_CHECKLIST.md`. Dataset terms and source credits remain applicable. No dataset ground-truth labels are injected into the live recognition pipeline.
+
+## Tests and measured results
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe scripts/doctor.py
+```
+
+`TEST_RESULTS.md` distinguishes automated verification, real local model measurements, and outstanding hardware/model-provider tests. `scripts/evaluate.py` runs labelled questions and records retrieval hit rate, recall and latency. Human judgement is required for answer accuracy:
+
+```powershell
+.\.venv\Scripts\python.exe scripts/evaluate.py docs/evaluation-cases.example.json --mode search --output evaluation-results.json
+```
+
+Edit the example cases and expected answers for your real images before using results in a report. Import all cases, then ask them while retention is still active. Do not report smoke-test timings as phone-to-answer latency or keyword checks as model accuracy.
+
+## Architecture and source map
+
+| Path | Responsibility |
+|---|---|
+| `server/main.py` | WebRTC receiver, API, queue, auth, lifecycle, retention |
+| `server/database.py` | MySQL frames/questions, device/time indices, deletion |
+| `server/imaging.py` | Sharpness/exposure gates, duplicate gate, brightness enhancement |
+| `server/analysis.py` | Tesseract OCR, YOLOv8n, multilingual embeddings |
+| `server/retrieval.py` | Device/time filtering, semantic and keyword ranking |
+| `server/assistant.py` | Vision endpoint, uncertainty, policy, local fallback |
+| `client/` | Accessible responsive assistant and dashboard, native browser APIs |
+| `scripts/` | Model setup, dataset download/import, evaluation, diagnostics |
+| `tests/` | API, policies, lifecycle and real loopback WebRTC integration |
+| `docs/` | Presentation, responsibilities, evaluation protocol and demo checklist |
+| `java/` | Original Java utilities retained for reference, not used by this server |
+
+WebRTC delivers live video to aiortc. The receiver updates a lightweight dashboard JPEG preview and samples analysis at most once per second per device. A bounded queue drops excess analysis work. Heavy image/model work runs in a worker thread; it does not run inside the video receiver. The receiver remains live while an AI answer is pending, and evidence images are copied under a short lock before generation so analysis and retention can continue during an answer. This favors correctness over multi-user throughput in a classroom demo.
+
+Frame gate defaults: reject mean brightness below 15 or above 245, reject Laplacian variance below 45, reject nearly unchanged frames except a 1-second refresh. These are tunable heuristics, not universal quality thresholds. Enhancement brightens moderately dark accepted frames; it does not reconstruct unreadable text or reverse motion blur.
+
+Search considers the latest 500 frames within the retention/time range. Cross-language retrieval depends on the optional semantic model being loaded. Frames with no OCR or object labels have no text embedding; they can still appear in recent/live visual questions. This is not image-vector search.
+
+The web frontend works in mobile browsers; it is not a native Android/iOS package. Confirm that your instructor accepts the mobile-web interpretation of “mobile app.” Incoming streaming meets the specified WebRTC requirement. The dashboard uses an MJPEG preview of the received stream. Continuous object alerts are now available; they describe supported detections and image regions without establishing a closed door, distance or route safety.
+
+## Git and submission
+
+The ZIP includes a local Git repository and an initial commit. No remote repository has been created. After your own changes, commit them from the extracted folder:
+
+```bash
+git add .
+git commit -m "Update World Lens project"
+```
+
+Create your team's remote repository and push it yourself. `.env`, access codes, recordings, large model files, downloaded datasets and certificates are ignored. On a fresh clone, run the setup scripts. Keep sources and attribution in the repository. Fill `docs/TEAM_RESPONSIBILITIES.md` with real team names and work performed. Rehearse with `docs/DEMO_CHECKLIST.md`, then add your actual hardware and answer-accuracy results.
+
+## Troubleshooting
+
+| Symptom | What to check |
+|---|---|
+| No camera API on phone | Trusted HTTPS, not an HTTP LAN IP or file opened directly |
+| Wrong/back camera unavailable | Camera dropdown, hardware availability, browser permissions; stop other camera apps |
+| Page works but stream stays connecting | Same Wi-Fi, firewall allows Python UDP, guest isolation, VPN, TURN for remote networks |
+| Speech input unavailable | Browser support, mic permission and internet; type the question |
+| Arabic/French not spoken | Install an OS/browser voice for that language |
+| No OCR | Tesseract executable path and language packs; inspect status |
+| Object detector unavailable | Install vision requirements; verify `models/yolov8n.pt` |
+| Keyword fallback displayed | Run model setup and restart; check `models/semantic` |
+| Uncertain live answer | Camera stopped, blurred, overexposed, stale evidence or models still loading |
+| Vision endpoint fallback | Model accepts images, endpoint URL, token, quota, JSON support, remote opt-in |
+| CPU model times out | Smaller/faster supported model, GPU or hosted provider |
+| Dataset disappears from timeline | Retention expired; re-import from the unchanged source dataset |
+
+## References
+
+- Project PDF supplied with the original ZIP.
+- Browser camera access and switching: https://developer.mozilla.org/en-US/docs/Web/API/MediaDevices/getUserMedia
+- aiortc: https://aiortc.readthedocs.io/en/latest/
+- COCO8: https://docs.ultralytics.com/datasets/detect/coco8/
+- COCO: https://cocodataset.org/ and its terms of use.
+- TextVQA: https://textvqa.org/
+- Multilingual embeddings: https://sbert.net/docs/sentence_transformer/pretrained_models.html
+- Local certificates: https://github.com/FiloSottile/mkcert
+- Gemma 3 vision: https://ollama.com/library/gemma3
+- Ollama compatible API: https://docs.ollama.com/api/openai-compatibility
+- Hugging Face inference: https://huggingface.co/docs/huggingface_hub/guides/inference

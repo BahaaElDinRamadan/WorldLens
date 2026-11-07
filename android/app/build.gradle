@@ -1,0 +1,14 @@
+plugins { id 'com.android.application' version '9.2.1' }
+android {
+    buildFeatures { buildConfig true }
+    namespace 'edu.mdip.worldlens'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'edu.mdip.worldlens'
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName '0.1'
+    }
+}
+dependencies { implementation 'io.github.webrtc-sdk:android:144.7559.15' }

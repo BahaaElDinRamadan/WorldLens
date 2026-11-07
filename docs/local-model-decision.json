@@ -1,0 +1,9 @@
+{
+  "generative_candidate": "HuggingFaceTB/SmolVLM-500M-Instruct",
+  "status": "download incomplete; not benchmarked, not enabled",
+  "reason": "1.015 GB transfer remained exceptionally slow; stopped after partial transfer to free bandwidth for the smaller measured candidate",
+  "small_candidate": "wkcn/TinyCLIP-ViT-8M-16-Text-3M-YFCC15M",
+  "small_status": "download/benchmark pending",
+  "default_enabled": false,
+  "note": "TinyCLIP is zero-shot image/text classification, not a free-form generative model. No CPU speed claims for unexecuted models."
+}

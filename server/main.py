@@ -1,0 +1,593 @@
+"""World Lens: authenticated WebRTC ingest, retained visual memory and dashboard."""
+import asyncio
+import re
+from contextlib import asynccontextmanager, suppress
+import io
+import logging
+from pathlib import Path
+import secrets
+import time
+import uuid
+from typing import Literal
+from urllib.parse import urlparse
+
+from aiortc import RTCPeerConnection, RTCSessionDescription, RTCConfiguration, RTCIceServer
+from aiortc.mediastreams import MediaStreamError
+from fastapi import FastAPI, APIRouter, Depends, HTTPException, Request, Response, UploadFile, File, Query
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from PIL import Image, UnidentifiedImageError
+
+from .config import ROOT, Settings
+from .database import Database
+from .analysis import Analyzer
+from .assistant import Assistant, UNCERTAIN, policy_reply, wants_text
+from . import imaging, retrieval, guidance
+from .obstacles import ObstacleTracker, spatialize
+
+log = logging.getLogger('worldlens')
+DEVICE_PATTERN = r'^[A-Za-z0-9_-]{1,64}$'
+Image.MAX_IMAGE_PIXELS = 16_000_000
+
+class Offer(BaseModel):
+    device: str = Field(pattern=DEVICE_PATTERN)
+    sdp: str = Field(min_length=1,max_length=100000)
+    type: Literal['offer']
+
+class Question(BaseModel):
+    device: str = Field(pattern=DEVICE_PATTERN)
+    question: str = Field(min_length=1,max_length=1000)
+    lang: Literal['en','fr','ar'] = 'en'
+    mode: Literal['live','recent','search'] = 'live'
+    understanding: Literal['auto','fast','detailed'] = 'auto'
+    since: float | None = Field(default=None,ge=0)
+    until: float | None = Field(default=None,ge=0)
+
+class Login(BaseModel):
+    code: str = Field(max_length=256)
+
+class Service:
+    def __init__(self, settings):
+        self.settings = settings
+        settings.prepare()
+        self.db = Database(settings)
+        self.analyzer = Analyzer(settings)
+        self.assistant = Assistant(settings)
+        self.latest = {}
+        self.obstacles = {}
+        self.devices = {}
+        self.peers = {}
+        self.usb_sessions = {}
+        self.receive_tasks = set()
+        self.queue = asyncio.Queue(maxsize=4)
+        self.pending = set()
+        self.memory_queue = asyncio.Queue(maxsize=2)
+        self.ocr_sampled = {}
+        self.previous = {}
+        self.saved_at = {}
+        self.generation = {}
+        self.work_lock = asyncio.Lock()
+        self.ask_lock = asyncio.Lock()
+        self.ready = False
+        self.login_attempts = {}
+        self.sessions = {}
+
+    def status(self, device):
+        return self.devices.setdefault(device, {'state':'idle','received':0,'saved':0,'dropped':0,'last_seen':0,'quality':'waiting','analysis_ms':None})
+
+    def process(self, device, image, ts, source, force=False, pose=None):
+        st = self.status(device)
+        quality, brightness, sig, reason = imaging.inspect(image)
+        st['quality'] = reason
+        if reason != 'accepted' and not force:
+            return None
+        if not force and not imaging.changed(sig,self.previous.get(device)) and ts-self.saved_at.get(device,0)<1:
+            st['quality'] = 'unchanged'
+            return None
+        processed, enhanced = imaging.enhance(image,brightness)
+        ocr, objects, text, embedding = self.analyzer.analyze(processed, fast=True) if source == 'camera' else self.analyzer.analyze(processed)
+        detector_status = self.analyzer.status.get('objects', '')
+        if detector_status.startswith(('unavailable', 'disabled', 'detection error')):
+            st['quality'] = 'analysis error'
+        spatialize(objects, processed.size)
+        if source == 'camera':
+            for obj in objects:
+                if pose:
+                    obj['view_heading'], obj['pose_session'] = pose
+            self.obstacles.setdefault(device, ObstacleTracker()).update(objects, ts)
+            guide = st.get('object_guide')
+            if guide and pose:
+                matches = [o for o in objects if o['label']==guide['target']]
+                if matches:
+                    found = max(matches, key=lambda o:o['area_ratio'])
+                    guide.update(heading=pose[0], side=found['position'])
+                    if found['position']=='center' and ts < guide['expires']:
+                        tracker = self.obstacles[device]
+                        tracker.sequence += 1
+                        tracker.event = dict(id=tracker.sequence, ts=ts, text=f"{guide['target'].capitalize()} ahead.")
+                        st.pop('object_guide', None)
+            st['analyzed_at'] = ts
+        frame_id = uuid.uuid4().hex
+        path = self.settings.data_dir/'frames'/f'{frame_id}.jpg'
+        processed.save(path,'JPEG',quality=85)
+        f = {'id':frame_id,'device':device,'ts':ts,'path':str(path),'ocr':ocr,'objects':objects,
+             'quality':round(quality,2),'brightness':round(brightness,2),'enhanced':enhanced,
+             'text':text,'embedding':embedding,'source':source}
+        try:
+            self.db.insert_frame(f)
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+        self.previous[device] = sig
+        self.saved_at[device] = ts
+        st['saved'] += 1
+        return f
+
+    async def worker(self):
+        await asyncio.to_thread(self.analyzer.warmup)
+        self.ready = True
+        while True:
+            device, image, ts, generation, pose = await self.queue.get()
+            try:
+                async with self.work_lock:
+                    if generation != self.generation.get(device,0):
+                        continue
+                    start = time.perf_counter()
+                    stored = await asyncio.to_thread(self.process,device,image,ts,'camera',False,pose)
+                    if stored and self.analyzer.languages and ts-self.ocr_sampled.get(device,0)>=8 and not self.memory_queue.full():
+                        self.memory_queue.put_nowait((stored,image.copy(),generation))
+                        self.ocr_sampled[device]=ts
+                    self.status(device)['analysis_ms'] = round((time.perf_counter()-start)*1000)
+            except Exception:
+                log.exception('Frame analysis failed')
+                self.status(device)['quality'] = 'analysis error'
+            finally:
+                self.pending.discard(device)
+                self.queue.task_done()
+
+    async def memory_worker(self):
+        # OCR is a separate bounded, best-effort lane; it never holds the detector lock.
+        from .ocr import read_label
+        while True:
+            frame,image,generation = await self.memory_queue.get()
+            try:
+                ocr = await asyncio.to_thread(read_label,image,self.analyzer.languages)
+                if not ocr['text']:
+                    continue
+                text = ' '.join([ocr['text']]+[o['label'] for o in frame['objects']])
+                embedding = await asyncio.to_thread(self.analyzer.encode,text)
+                async with self.work_lock:
+                    if generation == self.generation.get(frame['device'],0):
+                        await asyncio.to_thread(self.db.enrich_ocr,frame['id'],ocr['text'],text,embedding)
+            except Exception:
+                log.exception('Background OCR failed')
+            finally:
+                self.memory_queue.task_done()
+
+    async def retain(self):
+        while True:
+            async with self.work_lock:
+                await asyncio.to_thread(self.db.purge,self.settings.keep_minutes,self.settings.max_frames)
+            now = time.time()
+            for device, value in list(self.latest.items()):
+                if now-value[1]>15:
+                    self.latest.pop(device,None)
+            for key, expires in list(self.sessions.items()):
+                if expires<now:
+                    self.sessions.pop(key,None)
+            for device, st in list(self.devices.items()):
+                if device in self.usb_sessions and now-st['last_seen'] > 15:
+                    await self.stop_peer(device)
+                if device not in self.peers and now-st['last_seen']>self.settings.keep_minutes*60:
+                    self.devices.pop(device,None)
+                    self.previous.pop(device,None)
+                    self.saved_at.pop(device,None)
+            await asyncio.sleep(30)
+
+    @staticmethod
+    def to_preview(frame):
+        image = frame.to_image()
+        image.thumbnail((960,720))
+        b = io.BytesIO()
+        image.save(b,'JPEG',quality=75)
+        return image,b.getvalue()
+
+    def sample(self, device, image, now, pose=None):
+        if not self.ready:
+            return
+        if device in self.pending or self.queue.full():
+            self.status(device)['dropped'] += 1
+            return
+        self.pending.add(device)
+        self.queue.put_nowait((device, image, now, self.generation.get(device, 0), pose))
+
+    async def receive(self, device, track, pc):
+        preview_at = sample_at = 0
+        st = self.status(device)
+        try:
+            while True:
+                frame = await track.recv()
+                now = time.time()
+                st.update(state='live',last_seen=now)
+                st['received'] += 1
+                if now-preview_at<0.2:
+                    continue
+                image,jpeg = await asyncio.to_thread(self.to_preview,frame)
+                preview_at = now
+                self.latest[device] = (jpeg,now)
+                if now-sample_at>=1 and self.ready:
+                    sample_at = now
+                    self.sample(device, image, now)
+        except (MediaStreamError,asyncio.CancelledError):
+            pass
+        except Exception:
+            log.exception('Video receive error')
+        finally:
+            if self.peers.get(device) is pc:
+                st['state'] = 'stopped'
+                self.latest.pop(device,None)
+
+    async def stop_peer(self, device):
+        self.status(device).pop('object_guide', None)
+        self.status(device).pop('heading', None)
+        self.usb_sessions.pop(device, None)
+        self.obstacles.pop(device, None)
+        self.ocr_sampled.pop(device, None)
+        self.generation[device] = self.generation.get(device, 0)+1
+        self.previous.pop(device, None)
+        self.saved_at.pop(device, None)
+        pc = self.peers.pop(device,None)
+        if pc:
+            await pc.close()
+        if device in self.devices:
+            self.devices[device]['state'] = 'stopped'
+        self.latest.pop(device,None)
+
+
+def public_frame(f):
+    return {k:v for k,v in f.items() if k not in ('path','embedding','text')} | {'image_url':f"/api/frames/{f['id']}/image"}
+
+
+def create_app(settings=None):
+    service = Service(settings or Settings())
+
+    @asynccontextmanager
+    async def lifespan(app):
+        # Per-session cookies use fresh random values, never the access code itself.
+        print('\nWORLD LENS access code:',service.settings.token,'\n',flush=True)
+        worker = asyncio.create_task(service.worker())
+        retention = asyncio.create_task(service.retain())
+        memory = asyncio.create_task(service.memory_worker())
+        yield
+        await asyncio.gather(*(service.stop_peer(d) for d in list(service.peers)))
+        for task in list(service.receive_tasks):
+            task.cancel()
+        await asyncio.gather(*service.receive_tasks,return_exceptions=True)
+        worker.cancel()
+        retention.cancel()
+        memory.cancel()
+        await asyncio.gather(worker,retention,memory,return_exceptions=True)
+
+    app = FastAPI(title='World Lens',version='2.0.0',lifespan=lifespan)
+    app.state.service = service
+
+    @app.middleware('http')
+    async def headers(request, call_next):
+        # Require same-origin mutations; browsers send Origin for fetch POSTs.
+        origin = request.headers.get('origin')
+        if request.method not in ('GET','HEAD','OPTIONS') and origin:
+            if urlparse(origin).netloc != request.headers.get('host'):
+                return Response('Cross-origin request refused',status_code=403)
+        response = await call_next(request)
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        response.headers['X-Frame-Options'] = 'DENY'
+        response.headers['Referrer-Policy'] = 'same-origin'
+        response.headers['Cache-Control'] = 'no-store'
+        response.headers['Permissions-Policy'] = 'camera=(self), microphone=(self)'
+        response.headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+        return response
+
+    def auth(request: Request):
+        cookie = request.cookies.get('worldlens','')
+        if service.sessions.get(cookie,0)<time.time():
+            raise HTTPException(401,'Enter the access code shown in the server terminal.')
+
+    @app.post('/api/login')
+    async def login(data: Login, request: Request, response: Response):
+        host = request.client.host if request.client else 'unknown'
+        attempts = [t for t in service.login_attempts.get(host,[]) if t>time.time()-60]
+        if len(attempts)>=10:
+            raise HTTPException(429,'Too many attempts. Wait one minute.')
+        if not secrets.compare_digest(data.code,service.settings.token):
+            service.login_attempts[host] = attempts+[time.time()]
+            raise HTTPException(401,'Incorrect access code.')
+        service.login_attempts.pop(host,None)
+        session = secrets.token_urlsafe(32)
+        service.sessions[session] = time.time()+12*3600
+        response.set_cookie('worldlens',session,httponly=True,samesite='strict',secure=request.url.scheme=='https',max_age=12*3600)
+        return {'ok':True}
+
+    api = APIRouter(prefix='/api',dependencies=[Depends(auth)])
+
+    @api.post('/logout')
+    async def logout(request: Request,response: Response):
+        service.sessions.pop(request.cookies.get('worldlens',''),None)
+        response.delete_cookie('worldlens')
+        return {'ok':True}
+
+    @api.get('/status')
+    async def status():
+        return {'ready':service.ready,'analysis':dict(service.analyzer.status),'answer_mode':service.assistant.configuration(), 'detailed_vision':bool(service.settings.detail_model),
+                'retention_minutes':service.settings.keep_minutes,'queue_size':service.queue.qsize(),
+                'devices':{k:dict(v) for k,v in service.devices.items()}}
+
+    @api.get('/devices/{device}/assistance')
+    async def assistance(device: str, lang: Literal['en','fr','ar']='en'):
+        st = service.devices.get(device, {})
+        now = time.time()
+        if st.get('state') not in ('live', 'connected') or now-st.get('last_seen', 0) > 5:
+            return {'state':'disconnected', 'text':'Camera disconnected. Obstacle assistance is unavailable.'}
+        if service.analyzer.status.get('objects', '').startswith(('unavailable', 'disabled', 'detection error')):
+            return {'state':'unavailable', 'text':'Object detector unavailable. Obstacle assistance is unavailable.'}
+        if st.get('quality') in ('blur', 'exposure', 'analysis error'):
+            return {'state':'unusable', 'text':'Camera view unusable: '+st['quality']+'. Hold the camera steady and check lighting.'}
+        if now-st.get('analyzed_at', 0) > 6:
+            return {'state':'waiting', 'text':'No recent analysis. Obstacle assistance is unavailable while processing.'}
+        tracker = service.obstacles.get(device)
+        event = tracker.event if tracker else None
+        if event and now-event['ts'] < 5:
+            return {'state':'active', 'event':dict(event, text=guidance.cue_text(event['text'],lang))}
+        guide = st.get('object_guide')
+        if guide and tracker and now < guide['expires'] and st.get('heading') is not None:
+            cue = guidance.camera_turn(guide['heading'], guide['side'], st['heading'])
+            if cue != guide['last'] and not guide.get('scanning') and now-guide['changed'] >= 2:
+                guide.update(last=cue, changed=now)
+                tracker.sequence += 1
+                guide['cue_event'] = dict(id=tracker.sequence, ts=now, text=cue)
+                if cue.startswith('Scan slightly'):
+                    guide['scanning'] = True
+            cue_event = guide.get('cue_event')
+            if cue_event and cue_event['text'] == cue and now-cue_event['ts'] < 3:
+                return {'state':'active', 'event':dict(cue_event, text=guidance.cue_text(cue_event['text'],lang))}
+        return {'state':'active', 'event':None}
+
+    @api.get('/config')
+    async def config():
+        return {'iceServers':service.settings.ice_servers,'retention_minutes':service.settings.keep_minutes}
+
+    @api.get('/devices')
+    async def devices():
+        records = {d['device']:d for d in await asyncio.to_thread(service.db.devices)}
+        for device,st in service.devices.items():
+            records.setdefault(device,{'device':device,'frames':0,'last_frame':0}).update(st)
+        return list(records.values())
+
+    @api.post('/usb/start')
+    async def usb_start(device: str = Query(pattern=DEVICE_PATTERN)):
+        if len(service.peers) + len(service.usb_sessions) >= 6 and device not in service.peers and device not in service.usb_sessions:
+            raise HTTPException(429, 'Demo limit: six devices.')
+        await service.stop_peer(device)
+        session = uuid.uuid4().hex
+        service.usb_sessions[device] = session
+        service.status(device).update(state='connecting', last_seen=time.time(), sampled_at=0)
+        return {'session': session}
+
+    @api.post('/usb/stop')
+    async def usb_stop(device: str = Query(pattern=DEVICE_PATTERN), session: str = Query(pattern=r'^[a-f0-9]{32}$')):
+        if service.usb_sessions.get(device) == session:
+            await service.stop_peer(device)
+        return {'ok': True}
+
+    @api.post('/usb/frame')
+    async def usb_frame(request: Request, device: str = Query(pattern=DEVICE_PATTERN),
+                        session: str = Query(pattern=r'^[a-f0-9]{32}$'), rotation: int = 0, heading: float | None = Query(default=None, ge=-180, le=180)):
+        if service.usb_sessions.get(device) != session:
+            raise HTTPException(409, 'Camera session ended. Reconnect the camera.')
+        if rotation not in (0, 90, 180, 270):
+            raise HTTPException(400, 'Invalid rotation.')
+        raw = bytearray()
+        async for block in request.stream():
+            if len(raw) + len(block) > 512 * 1024:
+                raise HTTPException(413, 'Camera frame exceeds 512 KiB.')
+            raw.extend(block)
+
+        def decode():
+            with Image.open(io.BytesIO(raw)) as original:
+                if original.format != 'JPEG' or original.width*original.height > 960*720:
+                    raise ValueError('Invalid camera frame.')
+                image = original.convert('RGB')
+            if rotation:
+                image = image.rotate(-rotation, expand=True)
+                preview = io.BytesIO()
+                image.save(preview, 'JPEG', quality=75)
+                return image, preview.getvalue()
+            return image, bytes(raw)
+
+        try:
+            image, jpeg = await asyncio.to_thread(decode)
+        except (ValueError, OSError, Image.DecompressionBombError) as exc:
+            raise HTTPException(400, 'Invalid camera JPEG.') from exc
+        if service.usb_sessions.get(device) != session:
+            raise HTTPException(409, 'Camera session ended.')
+        now = time.time()
+        st = service.status(device)
+        st.update(state='live', last_seen=now, received=st['received']+1)
+        st['heading'] = heading
+        service.latest[device] = jpeg, now
+        if now-st['sampled_at'] >= 1:
+            st['sampled_at'] = now
+            service.sample(device, image, now, (heading, session) if heading is not None else None)
+        return {'received': st['received'], 'saved': st['saved']}
+
+    @api.post('/rtc/offer')
+    async def offer(data: Offer):
+        if len(service.peers)+len(service.usb_sessions)>=6 and data.device not in service.peers and data.device not in service.usb_sessions:
+            raise HTTPException(429,'Demo limit: six devices.')
+        await service.stop_peer(data.device)
+        ice = [RTCIceServer(**x) for x in service.settings.ice_servers]
+        pc = RTCPeerConnection(RTCConfiguration(iceServers=ice))
+        service.peers[data.device] = pc
+        service.status(data.device)['state'] = 'connecting'
+
+        @pc.on('track')
+        def on_track(track):
+            if track.kind=='video':
+                task = asyncio.create_task(service.receive(data.device,track,pc))
+                service.receive_tasks.add(task)
+                task.add_done_callback(service.receive_tasks.discard)
+
+        @pc.on('connectionstatechange')
+        async def on_state():
+            if service.peers.get(data.device) is pc:
+                service.status(data.device)['state'] = pc.connectionState
+                if pc.connectionState in ('failed','closed'):
+                    await service.stop_peer(data.device)
+
+        try:
+            await pc.setRemoteDescription(RTCSessionDescription(sdp=data.sdp,type=data.type))
+            await pc.setLocalDescription(await pc.createAnswer())
+        except Exception as e:
+            await service.stop_peer(data.device)
+            raise HTTPException(400,'Invalid or unsupported WebRTC offer.') from e
+
+        async def expire_unconnected():
+            await asyncio.sleep(25)
+            if service.peers.get(data.device) is pc and pc.connectionState!='connected':
+                await service.stop_peer(data.device)
+        task = asyncio.create_task(expire_unconnected())
+        service.receive_tasks.add(task)
+        task.add_done_callback(service.receive_tasks.discard)
+        return {'sdp':pc.localDescription.sdp,'type':pc.localDescription.type}
+
+    @api.post('/devices/{device}/stop')
+    async def stop(device: str):
+        await service.stop_peer(device)
+        return {'ok':True}
+
+    @api.get('/devices/{device}/preview')
+    async def preview(device: str, request: Request):
+        async def stream():
+            last = 0
+            while not await request.is_disconnected():
+                # Stop when auth expires or the stream disappears.
+                if service.sessions.get(request.cookies.get('worldlens',''),0)<time.time():
+                    return
+                pair = service.latest.get(device)
+                if not pair or time.time()-pair[1]>5:
+                    return
+                if pair[1]!=last:
+                    last = pair[1]
+                    yield b'--frame\r\nContent-Type: image/jpeg\r\n\r\n'+pair[0]+b'\r\n'
+                await asyncio.sleep(.2)
+        return StreamingResponse(stream(),media_type='multipart/x-mixed-replace; boundary=frame')
+
+    @api.get('/frames')
+    async def frames(device: str = Query(pattern=DEVICE_PATTERN), since: float | None=None, until: float | None=None, q: str=Query(default='',max_length=1000), limit: int=Query(default=40,ge=1,le=100)):
+        cutoff = time.time()-service.settings.keep_minutes*60
+        if q:
+            rows = await asyncio.to_thread(retrieval.retrieve,service.db,service.analyzer,device,q,'search',service.settings.keep_minutes,since,until,limit)
+        else:
+            rows = await asyncio.to_thread(service.db.frames,device,max(cutoff,since or 0),until,limit)
+        return [public_frame(f) for f in rows]
+
+    @api.get('/frames/{frame_id}/image')
+    async def frame_image(frame_id: str):
+        f = await asyncio.to_thread(service.db.frame,frame_id)
+        if not f or f['ts']<time.time()-service.settings.keep_minutes*60:
+            raise HTTPException(404,'Frame expired or deleted.')
+        return FileResponse(f['path'],media_type='image/jpeg')
+
+    @api.get('/questions')
+    async def questions(device: str = Query(pattern=DEVICE_PATTERN)):
+        return [q for q in await asyncio.to_thread(service.db.questions,device) if q['ts']>=time.time()-service.settings.keep_minutes*60]
+
+    @api.post('/ask')
+    async def ask(data: Question):
+        if not data.question.strip():
+            raise HTTPException(422,'Write or speak a question.')
+        if data.since is not None and data.until is not None and data.since>data.until:
+            raise HTTPException(422,'Start time must precede end time.')
+        if service.ask_lock.locked():
+            raise HTTPException(429,'Another question is processing. Please wait.')
+        async with service.ask_lock:
+            start = time.perf_counter()
+            target = guidance.target_for(data.question) if not policy_reply(data.question, data.lang) else None
+            if target and wants_text(data.question) and not (target == 'stop sign' and not re.search(r'\b(read|written|text|say)\b', data.question, re.I)):
+                target = None
+            if target:
+                async with service.work_lock:
+                    answer_generation = service.generation.get(data.device, 0)
+                    result, hits = await asyncio.to_thread(guidance.locate, service, data, target)
+                    if target == 'chair' and data.mode == 'live':
+                        tracker = service.obstacles.setdefault(data.device, ObstacleTracker())
+                        tracker.find_chair_until = time.time() + 60
+            else:
+                # Shared lock ensures retention cannot delete evidence during an answer.
+                async with service.work_lock:
+                    hits = await asyncio.to_thread(retrieval.retrieve,service.db,service.analyzer,data.device,data.question,data.mode,service.settings.keep_minutes,data.since,data.until)
+                    if data.mode=='live':
+                        st = service.devices.get(data.device,{})
+                        if st.get('state') not in ('live','connected') or time.time()-st.get('last_seen',0)>5 or st.get('quality') in ('blur','exposure','analysis error'):
+                            hits = []
+                        else:
+                            hits = [f for f in hits if time.time()-f['ts']<12 and f['source']=='camera']
+                    # Snapshot at most three images under the retention lock; model calls
+                    # can then run without pausing camera analysis or file cleanup.
+                    answer_generation = service.generation.get(data.device, 0)
+                    model_frames = [{**f, '_image_bytes':Path(f['path']).read_bytes()} for f in hits]
+                    # Plain doors can fail the frame sharpness gate even with readable lettering.
+                    if not hits and data.mode == 'live' and wants_text(data.question):
+                        preview = service.latest.get(data.device)
+                        if preview and time.time()-preview[1] < 2 and (data.since is None or preview[1] >= data.since) and (data.until is None or preview[1] <= data.until):
+                            model_frames = [dict(_image_bytes=preview[0], ts=preview[1], objects=[], ocr='')]
+
+                result = await asyncio.to_thread(service.assistant.answer,data.question,model_frames,data.lang,data.understanding)
+            async with service.work_lock:
+                if answer_generation != service.generation.get(data.device, 0):
+                    raise HTTPException(409,'Camera or history changed while answering. Ask again.')
+                result.update(frame_ids=[f['id'] for f in hits],frames=[public_frame(f) for f in hits],latency_ms=round((time.perf_counter()-start)*1000))
+                await asyncio.to_thread(service.db.log_question,data.device,data.question,data.lang,data.mode,result)
+            return result
+
+    @api.post('/import')
+    async def import_image(device: str=Query(default='dataset',pattern=DEVICE_PATTERN), file: UploadFile=File(...)):
+        if not service.ready:
+            raise HTTPException(503,'Models are still loading.')
+        raw = await file.read(8*1024*1024+1)
+        if len(raw)>8*1024*1024:
+            raise HTTPException(413,'Maximum image size: 8 MB.')
+        try:
+            with Image.open(io.BytesIO(raw)) as original:
+                if original.width*original.height>16_000_000 or min(original.size)<8:
+                    raise ValueError('Image dimensions invalid')
+                image = original.convert('RGB')
+                image.thumbnail((960,720))
+        except (UnidentifiedImageError,ValueError,OSError,Image.DecompressionBombError) as e:
+            raise HTTPException(400,'Upload a valid JPEG, PNG or WebP image up to 16 megapixels.') from e
+        async with service.work_lock:
+            result = await asyncio.to_thread(service.process,device,image,time.time(),'dataset',True)
+        return public_frame(result)
+
+    @api.delete('/devices/{device}/history')
+    async def clear_history(device: str):
+        await service.stop_peer(device)
+        async with service.work_lock:
+            service.generation[device] = service.generation.get(device,0)+1
+            await asyncio.to_thread(service.db.clear_device,device)
+            service.previous.pop(device,None)
+            service.saved_at.pop(device,None)
+        return {'ok':True}
+
+    app.include_router(api)
+    app.mount('/assets',StaticFiles(directory=ROOT/'client'),name='assets')
+
+    @app.get('/')
+    async def index():
+        return FileResponse(ROOT/'client/index.html')
+
+    @app.get('/dashboard')
+    async def dashboard():
+        return FileResponse(ROOT/'client/dashboard.html')
+
+    return app

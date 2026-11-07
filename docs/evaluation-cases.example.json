@@ -1,0 +1,4 @@
+[
+  {"image":"../datasets/coco8/images/train/000000000009.jpg","question":"What food or containers are visible?","lang":"en","expected_contains":[]},
+  {"image":"../datasets/coco8/images/train/000000000025.jpg","question":"Is there a giraffe in the image?","lang":"en","expected_contains":["giraffe"]}
+]

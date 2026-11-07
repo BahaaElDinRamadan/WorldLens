@@ -1,0 +1,82 @@
+"""Image-space observations and per-device short-lived obstacle tracking. No ranging."""
+
+def describe(objects):
+    if not objects:
+        return "No obstacle detected in the camera view; path safety is unconfirmed."
+    items = sorted(objects, key=lambda o: (o.get('position') == 'center', o.get('area_ratio', 0)), reverse=True)
+    return "Detected in the camera view: " + "; ".join(dict.fromkeys(o['label'] + " " + o.get('position', 'position unknown') + (", occupies a large part of the view" if o.get('area_ratio', 0) > .25 else "") for o in items[:5])) + ". Distances and path safety are unconfirmed."
+
+
+def object_summary(objects):
+    positions = {'left': 'on the left', 'center': 'in the center', 'right': 'on the right'}
+    items = sorted(objects, key=lambda o: o.get('area_ratio', 0), reverse=True)
+    descriptions = []
+    for obj in items:
+        label = obj['label']
+        where = positions.get(obj.get('position'), '')
+        article = '' if label in ('skis', 'scissors', 'broccoli') else ('an ' if label[:1].lower() in 'aeiou' else 'a ')
+        phrase = (article + label + ' ' + where).strip()
+        if phrase not in descriptions:
+            descriptions.append(phrase)
+        if len(descriptions) == 2:
+            break
+    if not descriptions:
+        return ''
+    summary = ' and '.join(descriptions) if len(descriptions) < 3 else ', '.join(descriptions[:-1]) + ', and ' + descriptions[-1]
+    return summary[0].upper() + summary[1:] + '.'
+
+
+def spatialize(objects, size):
+    width, height = size
+    for o in objects:
+        x1, y1, x2, y2 = o['box']
+        center = (x1+x2)/2/width
+        o['position'] = 'left' if center < 1/3 else 'right' if center > 2/3 else 'center'
+        o['area_ratio'] = round(max(0, x2-x1)*max(0, y2-y1)/(width*height), 4)
+    return objects
+
+
+def iou(a, b):
+    x = max(0, min(a[2], b[2])-max(a[0], b[0]))
+    y = max(0, min(a[3], b[3])-max(a[1], b[1]))
+    intersection = x*y
+    return intersection/max(1, (a[2]-a[0])*(a[3]-a[1])+(b[2]-b[0])*(b[3]-b[1])-intersection)
+
+
+class ObstacleTracker:
+    def __init__(self):
+        self.tracks = []
+        self.sequence = 0
+        self.event = None
+        self.last_alert = -100
+        self.find_chair_until = 0
+
+    def update(self, objects, now):
+        self.tracks = [t for t in self.tracks if now-t['seen'] < 4]
+        used = set()
+        candidates = []
+        for o in objects:
+            matches = [t for t in self.tracks if id(t) not in used and t['object']['label'] == o['label'] and iou(t['object']['box'], o['box']) > .25]
+            t = max(matches, key=lambda t: iou(t['object']['box'], o['box'])) if matches else None
+            if t is None:
+                t = dict(object=o, seen=now, hits=0, spoken=-100, spoken_area=0, position=o['position'])
+                self.tracks.append(t)
+            used.add(id(t))
+            moved = t['position'] != o['position']
+            area = o.get('area_ratio', 0)
+            expanding = area >= .06 and area >= 1.25 * t['object'].get('area_ratio', 0)
+            t.update(object=o, seen=now, hits=t['hits']+1)
+            finding = now < self.find_chair_until and o['label'] == 'chair'
+            central = o.get('position') == 'center' and (area >= .12 or expanding)
+            changed = moved or area >= 1.5 * t['spoken_area']
+            if (finding or central) and t['hits'] >= 2 and (t['spoken'] < 0 or changed and now-t['spoken'] >= 5):
+                candidates.append(t)
+        if candidates and now-self.last_alert >= 4:
+            t = max(candidates, key=lambda t: (t['object']['position']=='center', now < self.find_chair_until and t['object']['label']=='chair', t['object']['area_ratio']))
+            t.update(spoken=now, spoken_area=t['object']['area_ratio'], position=t['object']['position'])
+            self.sequence += 1
+            self.last_alert = now
+            obj = t['object']
+            position = 'ahead' if obj['position'] == 'center' else obj['position']
+            self.event = dict(id=self.sequence, ts=now, text=f"{obj['label'].capitalize()} {position}.")
+        return self.event

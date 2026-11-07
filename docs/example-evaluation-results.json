@@ -1,0 +1,39 @@
+{
+  "device": "eval-1793188924",
+  "cases": 2,
+  "mode": "search",
+  "p50_ms": 34.018905500033725,
+  "p95_ms": 41.90761400013798,
+  "hit_at_3": 1,
+  "note": "Keyword checks do not establish answer accuracy. Fill human_accuracy (0/1) after inspecting each source image. Imported images expire with retention.",
+  "results": [
+    {
+      "question": "What food or containers are visible?",
+      "answer": "Local observations only; I cannot fully answer that question. Object labels: bowl, broccoli",
+      "engine": "local evidence",
+      "latency_ms": 41.9,
+      "retrieval_hit_at_3": true,
+      "recall_at_3": 1.0,
+      "keyword_check": null,
+      "human_accuracy": null,
+      "human_comment": "",
+      "frame_ids": [
+        "a50e4f33ec6746889bcda05a9638c8c4"
+      ]
+    },
+    {
+      "question": "Is there a giraffe in the image?",
+      "answer": "Local observations only; I cannot fully answer that question. Object labels: giraffe",
+      "engine": "local evidence",
+      "latency_ms": 26.1,
+      "retrieval_hit_at_3": true,
+      "recall_at_3": 1.0,
+      "keyword_check": true,
+      "human_accuracy": null,
+      "human_comment": "",
+      "frame_ids": [
+        "7fc1826e284d436e8f584f6c2eb26601"
+      ]
+    }
+  ]
+}

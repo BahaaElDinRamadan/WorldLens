@@ -1,0 +1,20 @@
+{
+  "python": "3.12.14",
+  "platform": "Linux x86_64",
+  "packages": {
+    "fastapi": "0.162.0",
+    "uvicorn": "0.54.0",
+    "aiortc": "1.15.0",
+    "av": "17.1.0",
+    "httpx": "0.28.1",
+    "pillow": "12.3.0",
+    "numpy": "2.5.4",
+    "pytesseract": "0.3.13",
+    "ultralytics": "8.4.191",
+    "sentence-transformers": "5.7.0",
+    "torch": "2.14.1+cpu",
+    "torchvision": "0.29.1+cpu",
+    "pyee": "14.0.0",
+    "pytest": "9.2.0"
+  }
+}

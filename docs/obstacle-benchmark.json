@@ -1,0 +1,110 @@
+{
+  "dataset": "COCO8 smoke test, not held-out accuracy",
+  "confidence": 0.45,
+  "iou": 0.5,
+  "median_detector_ms": 65.3,
+  "images": [
+    {
+      "image": "000000000009.jpg",
+      "detector_ms": 2602.0,
+      "quality": "accepted",
+      "true_positive": 3,
+      "unmatched_predictions": [],
+      "missed_labels": [
+        "bowl",
+        "orange",
+        "orange",
+        "orange",
+        "orange"
+      ],
+      "synthetic_repeated_frame_alert": "Detected in the camera view: bowl center, occupies a large part of the view. Distances and path safety are unconfirmed."
+    },
+    {
+      "image": "000000000025.jpg",
+      "detector_ms": 78.4,
+      "quality": "accepted",
+      "true_positive": 1,
+      "unmatched_predictions": [],
+      "missed_labels": [
+        "giraffe"
+      ],
+      "synthetic_repeated_frame_alert": "Detected in the camera view: giraffe right. Distances and path safety are unconfirmed."
+    },
+    {
+      "image": "000000000030.jpg",
+      "detector_ms": 56.4,
+      "quality": "accepted",
+      "true_positive": 1,
+      "unmatched_predictions": [],
+      "missed_labels": [
+        "potted plant"
+      ],
+      "synthetic_repeated_frame_alert": "Detected in the camera view: vase center. Distances and path safety are unconfirmed."
+    },
+    {
+      "image": "000000000034.jpg",
+      "detector_ms": 49.0,
+      "quality": "accepted",
+      "true_positive": 1,
+      "unmatched_predictions": [],
+      "missed_labels": [],
+      "synthetic_repeated_frame_alert": "Detected in the camera view: zebra center, occupies a large part of the view. Distances and path safety are unconfirmed."
+    },
+    {
+      "image": "000000000036.jpg",
+      "detector_ms": 74.2,
+      "quality": "accepted",
+      "true_positive": 2,
+      "unmatched_predictions": [],
+      "missed_labels": [],
+      "synthetic_repeated_frame_alert": "Detected in the camera view: umbrella center, occupies a large part of the view. Distances and path safety are unconfirmed."
+    },
+    {
+      "image": "000000000042.jpg",
+      "detector_ms": 50.9,
+      "quality": "accepted",
+      "true_positive": 0,
+      "unmatched_predictions": [
+        "suitcase"
+      ],
+      "missed_labels": [
+        "dog"
+      ],
+      "synthetic_repeated_frame_alert": "Detected in the camera view: suitcase left. Distances and path safety are unconfirmed."
+    },
+    {
+      "image": "000000000049.jpg",
+      "detector_ms": 51.2,
+      "quality": "accepted",
+      "true_positive": 3,
+      "unmatched_predictions": [
+        "dog"
+      ],
+      "missed_labels": [
+        "horse",
+        "person",
+        "person",
+        "person",
+        "person",
+        "person"
+      ],
+      "synthetic_repeated_frame_alert": "Detected in the camera view: horse center. Distances and path safety are unconfirmed."
+    },
+    {
+      "image": "000000000061.jpg",
+      "detector_ms": 76.2,
+      "quality": "accepted",
+      "true_positive": 0,
+      "unmatched_predictions": [],
+      "missed_labels": [
+        "person",
+        "person",
+        "elephant",
+        "elephant",
+        "person"
+      ],
+      "synthetic_repeated_frame_alert": null
+    }
+  ],
+  "note": "Unmatched predictions are possible false positives or annotation omissions. Repeated image sequence exercises tracking, not real camera motion. Detector timing excludes OCR, embeddings, network and speech. Cold first inference included."
+}

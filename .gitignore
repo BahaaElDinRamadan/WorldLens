@@ -1,0 +1,42 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+certs/
+data/
+datasets/
+models/*.pt
+models/semantic/
+!models/README.md
+*.log
+
+models/smolvlm-500m/
+models/ocr/
+models/tinyclip/
+
+android/.gradle/
+android/.idea/
+android/local.properties
+android/**/build/
+android/build/
+# Local backups and test artifacts
+backups/
+.test-runtime/
+
+# Android secrets
+*.jks
+*.keystore
+keystore.properties
+
+# Other downloaded model weights
+*.safetensors
+*.onnx
+*.pth
+
+# Generated APK files
+*.apk
+
+# Local secrets
+.env.*
+!.env.example

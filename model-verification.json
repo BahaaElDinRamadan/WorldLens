@@ -1,0 +1,93 @@
+{
+  "status": {
+    "ocr": "eng+fra+ara",
+    "objects": "YOLOv8n ready",
+    "search": "multilingual semantic + keyword",
+    "compute": "cpu"
+  },
+  "dataset": "COCO8 (smoke tests only)",
+  "images": [
+    {
+      "image": "000000000009.jpg",
+      "seconds": 0.433,
+      "objects": [
+        "bowl",
+        "broccoli",
+        "bowl"
+      ],
+      "ocr": "",
+      "embedding_dimensions": 384
+    },
+    {
+      "image": "000000000025.jpg",
+      "seconds": 0.21,
+      "objects": [
+        "giraffe"
+      ],
+      "ocr": "",
+      "embedding_dimensions": 384
+    },
+    {
+      "image": "000000000030.jpg",
+      "seconds": 0.187,
+      "objects": [
+        "vase"
+      ],
+      "ocr": "",
+      "embedding_dimensions": 384
+    },
+    {
+      "image": "000000000034.jpg",
+      "seconds": 0.206,
+      "objects": [
+        "zebra"
+      ],
+      "ocr": "",
+      "embedding_dimensions": 384
+    },
+    {
+      "image": "000000000036.jpg",
+      "seconds": 0.206,
+      "objects": [
+        "person",
+        "umbrella"
+      ],
+      "ocr": "",
+      "embedding_dimensions": 384
+    },
+    {
+      "image": "000000000042.jpg",
+      "seconds": 0.196,
+      "objects": [
+        "suitcase"
+      ],
+      "ocr": "",
+      "embedding_dimensions": 384
+    },
+    {
+      "image": "000000000049.jpg",
+      "seconds": 0.185,
+      "objects": [
+        "potted plant",
+        "horse",
+        "dog",
+        "person"
+      ],
+      "ocr": "",
+      "embedding_dimensions": 384
+    },
+    {
+      "image": "000000000061.jpg",
+      "seconds": 0.216,
+      "objects": [],
+      "ocr": "",
+      "embedding_dimensions": null
+    }
+  ],
+  "synthetic_ocr": "EXIT ROOM 204",
+  "semantic_cosine": {
+    "english_french_related": 0.9849048910233011,
+    "unrelated": -0.02000089059583735
+  },
+  "note": "Detection labels are observed outputs, not scored accuracy. No external VLM call performed."
+}
