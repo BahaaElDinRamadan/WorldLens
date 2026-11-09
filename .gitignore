@@ -14,7 +14,10 @@ models/semantic/
 models/smolvlm-500m/
 models/ocr/
 models/tinyclip/
-
+# Downloaded AI model weights
+weights/
+models/*.pt
+*.gguf
 android/.gradle/
 android/.idea/
 android/local.properties

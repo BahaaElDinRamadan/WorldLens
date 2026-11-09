@@ -11,11 +11,46 @@ for label,names in LABELS.items():
 ALIASES = {'tv':'television|television set|t v|télé|تلفاز|تليفزيون','remote':'tv remote|remote control',
     'couch':'sofa|كنبة|كنباية','dining table':'table','cell phone':'phone|mobile phone|تلفون',
     'refrigerator':'fridge|frigo','potted plant':'plant','person':'people|man|woman|someone|ناس',
+    'door':'porte|باب|بواب','stairs':'staircase|step|steps|escalier|درج|درجات',
+    'wall':'mur|حيط|جدار','curb':'bordure|رصيف','railing':'handrail|rampe|درابزين',
     'chair':'seat','mouse':'mice','knife':'knives','bed':'تخت','laptop':'لابتوب|كمبيوتر محمول'}
 for label,aliases in ALIASES.items():
     for name in aliases.split('|'): NAMES[normalize(name)] = label
 OBJECT_NAME = re.compile(r'\b(?:'+'|'.join(map(re.escape,sorted(NAMES,key=len,reverse=True)))+r')\b')
 LOCATION = re.compile(r'\b(where|find|locate|looking for|guide|sit|seat|which direction|ou|trouv\w*|cherch\w*|localis\w*|asseoir|اين|وين|فين|ابحث|اجد|لاقي|بلاقي|اقعد|اجلس)\b')
+ASSISTANCE_MESSAGES = {
+    'en': {
+        'disconnected': 'Camera disconnected. Obstacle assistance is unavailable.',
+        'unavailable': 'Object detector unavailable. Obstacle assistance is unavailable.',
+        'waiting': 'No recent analysis. Obstacle assistance is unavailable while processing.',
+        'blur': 'The camera view is blurred or unusable. Hold the camera steady.',
+        'exposure': 'The camera view is too dark or bright to analyze.',
+        'error': 'Frame analysis failed. Obstacle assistance is temporarily unavailable.',
+    },
+    'fr': {
+        'disconnected': 'Caméra déconnectée. L’aide à la détection des obstacles est indisponible.',
+        'unavailable': 'Détecteur d’objets indisponible. L’aide aux obstacles est indisponible.',
+        'waiting': 'Aucune analyse récente. L’aide aux obstacles est indisponible pendant le traitement.',
+        'blur': 'L’image est floue ou inexploitable. Stabilisez la caméra.',
+        'exposure': 'L’image est trop sombre ou trop claire pour être analysée.',
+        'error': 'Échec de l’analyse de l’image. L’aide aux obstacles est temporairement indisponible.',
+    },
+    'ar': {
+        'disconnected': 'الكاميرا غير متصلة. مساعدة اكتشاف العوائق غير متاحة.',
+        'unavailable': 'كاشف الأجسام غير متاح. مساعدة اكتشاف العوائق غير متاحة.',
+        'waiting': 'لا يوجد تحليل حديث. مساعدة اكتشاف العوائق غير متاحة أثناء المعالجة.',
+        'blur': 'الصورة ضبابية أو غير صالحة للتحليل. ثبّت الكاميرا.',
+        'exposure': 'الصورة شديدة الظلام أو السطوع ولا يمكن تحليلها.',
+        'error': 'فشل تحليل الصورة. مساعدة اكتشاف العوائق غير متاحة مؤقتاً.',
+    },
+}
+
+
+def assistance_text(state, lang, detail=None):
+    messages = ASSISTANCE_MESSAGES[lang]
+    if state == 'unusable' and detail in ('blur', 'exposure'):
+        return messages[detail]
+    return messages.get(state, messages['error'])
 
 def target_for(question):
     text = normalize(question)
@@ -57,7 +92,27 @@ def locate(service,data,target):
             when=f'{age} seconds ago' if age<60 else f'{max(1,round(age/60))} minutes ago'
             words=f'{name.capitalize()} last seen {place}, {when}.'
     else:
-        words={'en':f'No recent {name} sighting.', 'fr':f'Aucune observation récente : {name}.','ar':f'لم أرَ {name} مؤخراً.'}[lang]
+        detector_failed=service.analyzer.status.get('objects','').startswith(
+            ('unavailable','disabled','detection error')
+        )
+        if detector_failed:
+            words={
+                'en':f'The object detector is unavailable, so I cannot confirm whether a {name} is present.',
+                'fr':f'Le détecteur d’objets est indisponible ; je ne peux pas confirmer la présence de {name}.',
+                'ar':f'كاشف الأجسام غير متاح، لذلك لا أستطيع تأكيد وجود {name}.',
+            }[lang]
+        elif data.mode == 'live':
+            words={
+                'en':f'I cannot confirm a recent location for {name}; the view may be stale and detection can miss objects.',
+                'fr':f'Je ne peux pas confirmer la position récente de {name} ; l’image peut être ancienne et la détection peut manquer des objets.',
+                'ar':f'لا أستطيع تأكيد موقع حديث لـ{name}؛ فقد تكون الصورة قديمة وقد لا يكتشف النظام بعض الأشياء.',
+            }[lang]
+        else:
+            words={
+                'en':f'No recent detection of {name} in the selected frames; this does not confirm that it is absent.',
+                'fr':f'Aucune détection récente de {name} dans les images choisies ; cela ne confirme pas son absence.',
+                'ar':f'لم يُكتشف {name} مؤخراً في الصور المحددة؛ وهذا لا يؤكد عدم وجوده.',
+            }[lang]
     if data.mode=='live':
         st.pop('object_guide',None)
         if live and place in ('left','right') and target!='person':

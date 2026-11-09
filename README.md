@@ -4,11 +4,11 @@ For the Java APK and the current laptop setup, start with [Android and backend s
 
 A VS Code project for **“An AI That Describes the World Out Loud”**, Multimedia Database and Image Processing, 2026–2027.
 
-Run the Python server on a laptop. Open the mobile web interface on a phone or laptop, choose a camera, ask a question, and inspect the evidence in the dashboard. This is a classroom prototype, not a mobility or navigation safety system.
+Run the Python server on a laptop. Use the responsive web assistant in Android Chrome or iPhone Safari, or the native Android APK documented in [Android and backend setup](ANDROID_SETUP.md). In a supported secure browser, WorldLens attempts to start the camera and microphone after login. A browser may still require a permission prompt or one tap on **Start listening**; this cannot be bypassed. Use **Stop listening** for privacy. This is a classroom prototype, not a mobility or navigation safety system.
 
 ## Local assistance update
 
-Continuous English obstacle alerts, camera-relative positions, IoU tracking/cooldowns and grounded safety-question observations are implemented. See [staged PowerShell commands, measured results and physical phone checklist](docs/ASSISTANCE_STAGES.md). The existing Python 3.10.7 environment was retained and tested; do not recreate it or overwrite your working `.env`. No distance estimates or route-safety guarantees are provided.
+Continuous camera-relative obstacle alerts, IoU tracking/cooldowns, English/French/Arabic speech, and grounded safety-question observations are implemented. YOLO-World uses the included `yolov8s-worldv2.pt` checkpoint with targeted door/frame/handle, wall, window, mirror and furniture prompts. Live samples coalesce to each device's newest frame while one shared detector worker processes them; the server exposes the six-device demo limit and queue/drop diagnostics. This is not a tested six-phone throughput guarantee. Whisper transcription and browser speech synthesis run locally/on-device; no paid API is required. See [requirements status](docs/REQUIREMENTS_CHECKLIST.md), [measured verification](docs/TEST_RESULTS.md), and the [physical phone checklist](docs/DEMO_CHECKLIST.md). Do not recreate an existing environment or overwrite your working `.env`. No distance estimates or route-safety guarantees are provided.
 
 ## Start here: Windows + VS Code
 
@@ -24,7 +24,7 @@ if (!(Test-Path .env)) { Copy-Item .env.example .env }
 .\.venv\Scripts\python.exe run.py
 ```
 
-Model download is a one-time operation. It downloads approximately 600 MB for multilingual search. YOLOv8n weights and the eight COCO8 sample images are already included in the ZIP. `setup_models.py` can download YOLO weights if you clone the Git repository instead.
+Model download is a one-time operation. It downloads approximately 600 MB for multilingual search. YOLO-World and standard YOLO weights are included in the ZIP. `setup_models.py` can download model assets if you clone the Git repository instead. The first faster-whisper transcription downloads its local base model if it is not already cached.
 
 Open **http://127.0.0.1:8000**. Enter the access code printed in the terminal. Press **Start camera**. Open **http://127.0.0.1:8000/dashboard** in another tab. Select the camera device in the dashboard dropdown.
 
@@ -55,6 +55,8 @@ On Linux CPU-only machines, installing CPU PyTorch first as shown in the Windows
 
 Check `tesseract --list-langs`. Missing languages appear in the session's OCR status as only the languages actually available. Restart the server after changing installations or `.env`.
 
+If the Windows installer has only English, run `.\.venv\Scripts\python.exe scripts\setup_ocr.py` to install the local English, French, and Arabic `tessdata_fast` files under the ignored `models\ocr` directory. `scripts\doctor.py` reports the languages the application actually detects.
+
 ## Phone setup: HTTPS on the same Wi-Fi
 
 Camera permission requires a secure browser context. Laptop `localhost` works over HTTP. A phone visiting an HTTP LAN IP does not receive the localhost exception. Use a **trusted HTTPS certificate**.
@@ -80,7 +82,7 @@ mkcert -CAROOT
 .\.venv\Scripts\python.exe run.py --host 0.0.0.0 --cert certs/cert.pem --key certs/key.pem
 ```
 
-6. On the phone, open **https://192.168.1.20:8000**, enter the terminal's access code, allow camera access, and press **Start camera**. On the laptop use **https://localhost:8000/dashboard**.
+6. On the phone, open **https://192.168.1.20:8000**, enter the terminal's access code, and grant camera and microphone access when asked. Previously granted permissions start hands-free automatically. If the browser blocks audio activation, tap **Start listening** once; the control then becomes **Stop listening**. On the laptop use **https://localhost:8000/dashboard**.
 7. Allow the Python application through your firewall on **private networks**. WebRTC uses UDP in addition to the HTTPS port. If the page loads but video does not, check firewall rules, VPNs, Wi-Fi client isolation and the selected device.
 
 Switch front/back uses exact facing constraints and releases the current camera first. A camera dropdown gives an additional device-selection path. A laptop with only one webcam cannot produce a rear camera. Phones may expose multiple lenses; test the actual selected camera. Only one camera streams per browser tab.
@@ -123,7 +125,7 @@ ALLOW_REMOTE_AI=true
 
 Select the model from the provider's current supported list. Your original hard-coded Gemma endpoint was replaced with configuration because hosted availability varies. Remote mode sends the question and up to three selected frames to that provider. Tokens stay on the server. Accounts may have quotas or costs. No credential is included, and no hosted generation has been claimed as tested.
 
-The app requests a structured JSON answer with an uncertainty flag. Unsupported, malformed or failed model responses fall back visibly to local evidence. The uncertainty flag is a model assessment, not a probability of correctness. The prompt and conservative multilingual safety filter reduce risk but do not make a generative model reliable for navigation.
+The app requests a structured JSON answer with an uncertainty flag. Door and obstacle questions include the actual recent image plus detector labels, confidence values and boxes as fallible hints. Unsupported, malformed or failed model responses fall back visibly to local evidence. The configured local Qwen3-VL-compatible endpoint answered its model-list request during project verification, but an image question timed out; end-to-end VLM recognition therefore remains unverified here. The uncertainty flag is a model assessment, not a probability of correctness. The prompt and conservative multilingual safety filter reduce risk but do not make a generative model reliable for navigation.
 
 ## Camera, speech and memory
 
@@ -131,7 +133,7 @@ The app requests a structured JSON answer with an uncertainty flag. Unsupported,
 - **Recent frames:** up to three latest retained frames from that device.
 - **Search memory:** multilingual text embeddings over OCR and object labels plus keyword overlap. Time bounds are available on the dashboard. Empty or weak search results produce uncertainty.
 - **Speech:** English, French or Arabic recognition and output when the browser/OS supports them. Voice input may use the browser vendor's online service. The transcript is editable before submission. Typed input always works. Install system voices for the languages you need.
-- **Privacy:** a shared demo access code protects the API, previews and stored images. Everyone with that code can inspect the team's devices; this is not multi-user authorization. Cookies expire after 12 hours and are invalidated on restart/logout.
+- **Privacy:** a shared demo access code protects the API, previews and stored images. Device histories are queried separately, but everyone with that code can inspect every device; there is no per-user tenant isolation or administrator role. Cookies expire after 12 hours and are invalidated on restart/logout.
 - **Retention:** frames and question history expire after 10 minutes by default. The cleanup task runs every 30 seconds, with physical deletion delayed while an answer is using evidence. `MAX_FRAMES` caps stored frames. Downloaded source datasets and exported JSON files are outside automatic retention.
 - **Delete history:** stops the selected stream, deletes its retained images/questions and invalidates queued frames. The user must restart that camera to record again.
 
@@ -169,6 +171,8 @@ See `docs/DATASETS.md`, `docs/evaluation-cases.example.json` and `docs/DEMO_CHEC
 .\.venv\Scripts\python.exe scripts/doctor.py
 ```
 
+The test fixture uses only `MYSQL_TEST_DATABASE` (default `worldlens_test`) and refuses to fall back to `MYSQL_DATABASE`. Have a database administrator create that separate schema and a dedicated test account; grant the account `CREATE`, `SELECT`, `INSERT`, `UPDATE`, and `DELETE` on `worldlens_test.*` only. Put its credentials in `MYSQL_TEST_USER` and `MYSQL_TEST_PASSWORD`. Do not grant the test account access to the application database. The fixture serializes test runs and clears only its two WorldLens tables in the test schema.
+
 `TEST_RESULTS.md` distinguishes automated verification, real local model measurements, and outstanding hardware/model-provider tests. `scripts/evaluate.py` runs labelled questions and records retrieval hit rate, recall and latency. Human judgement is required for answer accuracy:
 
 ```powershell
@@ -181,25 +185,25 @@ Edit the example cases and expected answers for your real images before using re
 
 | Path | Responsibility |
 |---|---|
-| `server/main.py` | WebRTC receiver, API, queue, auth, lifecycle, retention |
+| `server/main.py` | WebRTC receiver, latest-frame analysis queue, API, auth, lifecycle, retention |
 | `server/database.py` | MySQL frames/questions, device/time indices, deletion |
 | `server/imaging.py` | Sharpness/exposure gates, duplicate gate, brightness enhancement |
-| `server/analysis.py` | Tesseract OCR, YOLOv8n, multilingual embeddings |
+| `server/analysis.py` | YOLO-World indoor/object prompts and confidence filtering |
 | `server/retrieval.py` | Device/time filtering, semantic and keyword ranking |
 | `server/assistant.py` | Vision endpoint, uncertainty, policy, local fallback |
 | `client/` | Accessible responsive assistant and dashboard, native browser APIs |
+| `android/` | Native Android app and sampled authenticated camera upload |
 | `scripts/` | Model setup, dataset download/import, evaluation, diagnostics |
 | `tests/` | API, policies, lifecycle and real loopback WebRTC integration |
 | `docs/` | Presentation, responsibilities, evaluation protocol and demo checklist |
-| `java/` | Original Java utilities retained for reference, not used by this server |
 
-WebRTC delivers live video to aiortc. The receiver updates a lightweight dashboard JPEG preview and samples analysis at most once per second per device. A bounded queue drops excess analysis work. Heavy image/model work runs in a worker thread; it does not run inside the video receiver. The receiver remains live while an AI answer is pending, and evidence images are copied under a short lock before generation so analysis and retention can continue during an answer. This favors correctness over multi-user throughput in a classroom demo.
+Browser WebRTC delivers live video to aiortc; the native Android app posts sampled JPEG frames over its authenticated session. The receiver updates a lightweight dashboard JPEG preview and samples analysis at most once per second per device. A bounded, fair queue coalesces waiting work to the latest frame per device; one YOLO model still serializes analysis across devices. The receiver remains live while an AI answer is pending, and evidence images are copied under a short lock before generation so analysis and retention can continue during an answer.
 
 Frame gate defaults: reject mean brightness below 15 or above 245, reject Laplacian variance below 45, reject nearly unchanged frames except a 1-second refresh. These are tunable heuristics, not universal quality thresholds. Enhancement brightens moderately dark accepted frames; it does not reconstruct unreadable text or reverse motion blur.
 
-Search considers the latest 500 frames within the retention/time range. Cross-language retrieval depends on the optional semantic model being loaded. Frames with no OCR or object labels have no text embedding; they can still appear in recent/live visual questions. This is not image-vector search.
+Search considers the latest 500 frames within the retention/time range. Cross-language retrieval depends on the optional semantic model being loaded. Live object embedding and OCR run in a separate background lane so they do not hold up the detector; frames with no OCR or object labels have no text embedding. This is not image-vector search.
 
-The web frontend works in mobile browsers; it is not a native Android/iOS package. Confirm that your instructor accepts the mobile-web interpretation of “mobile app.” Incoming streaming meets the specified WebRTC requirement. The dashboard uses an MJPEG preview of the received stream. Continuous object alerts are now available; they describe supported detections and image regions without establishing a closed door, distance or route safety.
+The browser UI supports Android Chrome and iPhone Safari when the operating system/browser permits camera, microphone, speech and WebRTC. The native Android APK uses sampled JPEG upload rather than WebRTC; iOS uses the browser. The dashboard uses an authenticated MJPEG preview of the selected stream. Automated tests do not establish physical-device compatibility or six-device performance.
 
 ## Git and submission
 
@@ -222,7 +226,7 @@ Create your team's remote repository and push it yourself. `.env`, access codes,
 | Speech input unavailable | Browser support, mic permission and internet; type the question |
 | Arabic/French not spoken | Install an OS/browser voice for that language |
 | No OCR | Tesseract executable path and language packs; inspect status |
-| Object detector unavailable | Install vision requirements; verify `models/yolov8n.pt` |
+| Object detector unavailable | Install vision requirements; verify `models/yolov8s-worldv2.pt` |
 | Keyword fallback displayed | Run model setup and restart; check `models/semantic` |
 | Uncertain live answer | Camera stopped, blurred, overexposed, stale evidence or models still loading |
 | Vision endpoint fallback | Model accepts images, endpoint URL, token, quota, JSON support, remote opt-in |
@@ -231,7 +235,7 @@ Create your team's remote repository and push it yourself. `.env`, access codes,
 
 ## References
 
-- Project PDF supplied with the original ZIP.
+- The professor's official assignment PDF was not found in this repository or the course folder searched; the checklist is based on the requirements supplied in the project request. Confirm against the official document before submission.
 - Browser camera access and switching: https://developer.mozilla.org/en-US/docs/Web/API/MediaDevices/getUserMedia
 - aiortc: https://aiortc.readthedocs.io/en/latest/
 - COCO8: https://docs.ultralytics.com/datasets/detect/coco8/

@@ -28,6 +28,7 @@ from .obstacles import ObstacleTracker, spatialize
 
 log = logging.getLogger('worldlens')
 DEVICE_PATTERN = r'^[A-Za-z0-9_-]{1,64}$'
+MAX_ACTIVE_DEVICES = 6
 Image.MAX_IMAGE_PIXELS = 16_000_000
 
 class Offer(BaseModel):
@@ -60,8 +61,10 @@ class Service:
         self.peers = {}
         self.usb_sessions = {}
         self.receive_tasks = set()
-        self.queue = asyncio.Queue(maxsize=4)
+        self.queue = asyncio.Queue(maxsize=MAX_ACTIVE_DEVICES)
         self.pending = set()
+        self.queued = set()
+        self.pending_samples = {}
         self.memory_queue = asyncio.Queue(maxsize=2)
         self.ocr_sampled = {}
         self.previous = {}
@@ -81,10 +84,14 @@ class Service:
         quality, brightness, sig, reason = imaging.inspect(image)
         st['quality'] = reason
         if reason != 'accepted' and not force:
+            st['rejected_frames'] = st.get('rejected_frames', 0) + 1
+            st['rejected_reason'] = reason
             return None
         if not force and not imaging.changed(sig,self.previous.get(device)) and ts-self.saved_at.get(device,0)<1:
             st['quality'] = 'unchanged'
+            st['duplicate_frames'] = st.get('duplicate_frames', 0) + 1
             return None
+        st.pop('rejected_reason', None)
         processed, enhanced = imaging.enhance(image,brightness)
         ocr, objects, text, embedding = self.analyzer.analyze(processed, fast=True) if source == 'camera' else self.analyzer.analyze(processed)
         detector_status = self.analyzer.status.get('objects', '')
@@ -92,6 +99,8 @@ class Service:
             st['quality'] = 'analysis error'
         spatialize(objects, processed.size)
         if source == 'camera':
+            st['detections'] = objects[:8]
+            st['last_detection_at'] = ts
             for obj in objects:
                 if pose:
                     obj['view_heading'], obj['pose_session'] = pose
@@ -128,22 +137,35 @@ class Service:
         await asyncio.to_thread(self.analyzer.warmup)
         self.ready = True
         while True:
-            device, image, ts, generation, pose = await self.queue.get()
+            device = await self.queue.get()
+            self.queued.discard(device)
             try:
-                async with self.work_lock:
-                    if generation != self.generation.get(device,0):
-                        continue
-                    start = time.perf_counter()
-                    stored = await asyncio.to_thread(self.process,device,image,ts,'camera',False,pose)
-                    if stored and self.analyzer.languages and ts-self.ocr_sampled.get(device,0)>=8 and not self.memory_queue.full():
-                        self.memory_queue.put_nowait((stored,image.copy(),generation))
-                        self.ocr_sampled[device]=ts
-                    self.status(device)['analysis_ms'] = round((time.perf_counter()-start)*1000)
+                sample = self.pending_samples.pop(device, None)
+                if sample is not None:
+                    image, ts, generation, pose = sample
+                    if generation == self.generation.get(device,0):
+                        async with self.work_lock:
+                            start = time.perf_counter()
+                            stored = await asyncio.to_thread(self.process,device,image,ts,'camera',False,pose)
+                            if stored and (self.analyzer.languages or self.analyzer.encoder) and ts-self.ocr_sampled.get(device,0)>=8 and not self.memory_queue.full():
+                                self.memory_queue.put_nowait((stored,image.copy(),generation))
+                                self.ocr_sampled[device]=ts
+                            self.status(device)['analysis_ms'] = round((time.perf_counter()-start)*1000)
             except Exception:
                 log.exception('Frame analysis failed')
                 self.status(device)['quality'] = 'analysis error'
             finally:
-                self.pending.discard(device)
+                if device in self.pending_samples:
+                    if not self.queue.full():
+                        self.queued.add(device)
+                        self.queue.put_nowait(device)
+                    else:
+                        self.pending_samples.pop(device, None)
+                        self.status(device)['dropped'] += 1
+                        self.status(device)['queue_dropped'] = self.status(device).get('queue_dropped',0)+1
+                        self.pending.discard(device)
+                else:
+                    self.pending.discard(device)
                 self.queue.task_done()
 
     async def memory_worker(self):
@@ -153,9 +175,10 @@ class Service:
             frame,image,generation = await self.memory_queue.get()
             try:
                 ocr = await asyncio.to_thread(read_label,image,self.analyzer.languages)
-                if not ocr['text']:
+                labels = ' '.join(o['label'] for o in frame['objects'])
+                text = ' '.join(part for part in (ocr['text'],labels) if part)
+                if not text:
                     continue
-                text = ' '.join([ocr['text']]+[o['label'] for o in frame['objects']])
                 embedding = await asyncio.to_thread(self.analyzer.encode,text)
                 async with self.work_lock:
                     if generation == self.generation.get(frame['device'],0):
@@ -196,11 +219,20 @@ class Service:
     def sample(self, device, image, now, pose=None):
         if not self.ready:
             return
-        if device in self.pending or self.queue.full():
+        generation = self.generation.get(device, 0)
+        if device in self.pending:
+            self.pending_samples[device] = (image, now, generation, pose)
             self.status(device)['dropped'] += 1
+            self.status(device)['coalesced_frames'] = self.status(device).get('coalesced_frames',0)+1
+            return
+        if self.queue.full():
+            self.status(device)['dropped'] += 1
+            self.status(device)['queue_dropped'] = self.status(device).get('queue_dropped',0)+1
             return
         self.pending.add(device)
-        self.queue.put_nowait((device, image, now, self.generation.get(device, 0), pose))
+        self.queued.add(device)
+        self.pending_samples[device] = (image, now, generation, pose)
+        self.queue.put_nowait(device)
 
     async def receive(self, device, track, pc):
         preview_at = sample_at = 0
@@ -210,6 +242,7 @@ class Service:
                 frame = await track.recv()
                 now = time.time()
                 st.update(state='live',last_seen=now)
+                st.pop('stream_error', None)
                 st['received'] += 1
                 if now-preview_at<0.2:
                     continue
@@ -219,9 +252,13 @@ class Service:
                 if now-sample_at>=1 and self.ready:
                     sample_at = now
                     self.sample(device, image, now)
-        except (MediaStreamError,asyncio.CancelledError):
+        except MediaStreamError:
+            if self.peers.get(device) is pc:
+                st['stream_error'] = 'Video track ended.'
+        except asyncio.CancelledError:
             pass
         except Exception:
+            st['stream_error'] = 'Video frame reception failed.'
             log.exception('Video receive error')
         finally:
             if self.peers.get(device) is pc:
@@ -234,6 +271,7 @@ class Service:
         self.usb_sessions.pop(device, None)
         self.obstacles.pop(device, None)
         self.ocr_sampled.pop(device, None)
+        self.pending_samples.pop(device, None)
         self.generation[device] = self.generation.get(device, 0)+1
         self.previous.pop(device, None)
         self.saved_at.pop(device, None)
@@ -310,6 +348,73 @@ def create_app(settings=None):
 
     api = APIRouter(prefix='/api',dependencies=[Depends(auth)])
 
+    # Automatic speech transcription:
+    # English, French and Arabic.
+    speech_lock = asyncio.Lock()
+
+    @api.post('/transcribe')
+    async def transcribe(file: UploadFile = File(...)):
+        from .speech import (
+            transcribe_audio,
+            MAX_AUDIO_BYTES
+        )
+
+        allowed_types = {
+            'audio/webm': '.webm',
+            'audio/mp4': '.mp4',
+            'audio/ogg': '.ogg',
+            'audio/wav': '.wav',
+            'audio/x-wav': '.wav'
+        }
+
+        content_type = (
+            file.content_type or ''
+        ).split(';')[0].lower().strip()
+
+        suffix = allowed_types.get(content_type)
+
+        if not suffix:
+            raise HTTPException(
+                415,
+                'Unsupported microphone audio format.'
+            )
+
+        raw = await file.read(MAX_AUDIO_BYTES + 1)
+
+        if not raw:
+            raise HTTPException(
+                400,
+                'No microphone audio received.'
+            )
+
+        if len(raw) > MAX_AUDIO_BYTES:
+            raise HTTPException(
+                413,
+                'Microphone recording is too large.'
+            )
+
+        try:
+            async with speech_lock:
+                result = await asyncio.to_thread(
+                    transcribe_audio,
+                    raw,
+                    suffix
+                )
+        except ValueError as exc:
+            raise HTTPException(
+                400,
+                str(exc)
+            ) from exc
+        except Exception:
+            log.exception('Speech transcription failed')
+            raise HTTPException(
+                503,
+                'Speech recognition is unavailable.'
+            )
+
+        return result
+
+
     @api.post('/logout')
     async def logout(request: Request,response: Response):
         service.sessions.pop(request.cookies.get('worldlens',''),None)
@@ -318,8 +423,22 @@ def create_app(settings=None):
 
     @api.get('/status')
     async def status():
+        now = time.time()
+        active_devices = sum(
+            st.get('state') in ('live', 'connected')
+            and now-st.get('last_seen', 0) <= 5
+            for st in service.devices.values()
+        )
         return {'ready':service.ready,'analysis':dict(service.analyzer.status),'answer_mode':service.assistant.configuration(), 'detailed_vision':bool(service.settings.detail_model),
-                'retention_minutes':service.settings.keep_minutes,'queue_size':service.queue.qsize(),
+                'retention_minutes':service.settings.keep_minutes,
+                'queue_size':service.queue.qsize(),
+                'processing': {
+                    'queue_size': service.queue.qsize(),
+                    'queue_capacity': MAX_ACTIVE_DEVICES,
+                    'pending_devices': len(service.pending),
+                    'active_devices': active_devices,
+                    'device_limit': MAX_ACTIVE_DEVICES,
+                },
                 'devices':{k:dict(v) for k,v in service.devices.items()}}
 
     @api.get('/devices/{device}/assistance')
@@ -327,13 +446,13 @@ def create_app(settings=None):
         st = service.devices.get(device, {})
         now = time.time()
         if st.get('state') not in ('live', 'connected') or now-st.get('last_seen', 0) > 5:
-            return {'state':'disconnected', 'text':'Camera disconnected. Obstacle assistance is unavailable.'}
+            return {'state':'disconnected', 'text':guidance.assistance_text('disconnected',lang)}
         if service.analyzer.status.get('objects', '').startswith(('unavailable', 'disabled', 'detection error')):
-            return {'state':'unavailable', 'text':'Object detector unavailable. Obstacle assistance is unavailable.'}
+            return {'state':'unavailable', 'text':guidance.assistance_text('unavailable',lang)}
         if st.get('quality') in ('blur', 'exposure', 'analysis error'):
-            return {'state':'unusable', 'text':'Camera view unusable: '+st['quality']+'. Hold the camera steady and check lighting.'}
+            return {'state':'unusable', 'text':guidance.assistance_text('unusable',lang,st['quality'])}
         if now-st.get('analyzed_at', 0) > 6:
-            return {'state':'waiting', 'text':'No recent analysis. Obstacle assistance is unavailable while processing.'}
+            return {'state':'waiting', 'text':guidance.assistance_text('waiting',lang)}
         tracker = service.obstacles.get(device)
         event = tracker.event if tracker else None
         if event and now-event['ts'] < 5:
@@ -365,8 +484,8 @@ def create_app(settings=None):
 
     @api.post('/usb/start')
     async def usb_start(device: str = Query(pattern=DEVICE_PATTERN)):
-        if len(service.peers) + len(service.usb_sessions) >= 6 and device not in service.peers and device not in service.usb_sessions:
-            raise HTTPException(429, 'Demo limit: six devices.')
+        if len(service.peers) + len(service.usb_sessions) >= MAX_ACTIVE_DEVICES and device not in service.peers and device not in service.usb_sessions:
+            raise HTTPException(429, f'Demo limit: {MAX_ACTIVE_DEVICES} devices.')
         await service.stop_peer(device)
         session = uuid.uuid4().hex
         service.usb_sessions[device] = session
@@ -422,8 +541,8 @@ def create_app(settings=None):
 
     @api.post('/rtc/offer')
     async def offer(data: Offer):
-        if len(service.peers)+len(service.usb_sessions)>=6 and data.device not in service.peers and data.device not in service.usb_sessions:
-            raise HTTPException(429,'Demo limit: six devices.')
+        if len(service.peers)+len(service.usb_sessions)>=MAX_ACTIVE_DEVICES and data.device not in service.peers and data.device not in service.usb_sessions:
+            raise HTTPException(429,f'Demo limit: {MAX_ACTIVE_DEVICES} devices.')
         await service.stop_peer(data.device)
         ice = [RTCIceServer(**x) for x in service.settings.ice_servers]
         pc = RTCPeerConnection(RTCConfiguration(iceServers=ice))
@@ -536,8 +655,8 @@ def create_app(settings=None):
                     # can then run without pausing camera analysis or file cleanup.
                     answer_generation = service.generation.get(data.device, 0)
                     model_frames = [{**f, '_image_bytes':Path(f['path']).read_bytes()} for f in hits]
-                    # Plain doors can fail the frame sharpness gate even with readable lettering.
-                    if not hits and data.mode == 'live' and wants_text(data.question):
+                    # Preserve a fresh image for reasoning when quality/dedup gates skipped storage.
+                    if not hits and data.mode == 'live':
                         preview = service.latest.get(data.device)
                         if preview and time.time()-preview[1] < 2 and (data.since is None or preview[1] >= data.since) and (data.until is None or preview[1] <= data.until):
                             model_frames = [dict(_image_bytes=preview[0], ts=preview[1], objects=[], ocr='')]

@@ -37,6 +37,30 @@ function showHistory(rows){
     const links=node('div',undefined,'evidence-links');evidenceLinks(q.frame_ids.map(id=>({id,ts:q.ts,image_url:`/api/frames/${id}/image`})),links);item.append(links);$('questionHistory').append(item);
   }
 }
+function showLiveDetections(st,live,detectorStatus){
+  const list=$('detectionList'), diagnostics=$('detectionDiagnostics');
+  list.replaceChildren();
+  const detectorReady=!/^(unavailable|disabled|detection error)/i.test(detectorStatus||'');
+  const current=live && st.last_detection_at && Date.now()/1000-st.last_detection_at<=6;
+  const detections=current&&detectorReady?(st.detections||[]):[];
+  if(detections.length){
+    for(const detection of detections){
+      const position={left:'left',center:'center',right:'right'}[detection.position]||'position unknown';
+      const confidence=Number.isFinite(detection.confidence)?` ${Math.round(detection.confidence*100)}%`:'';
+      list.append(node('span',`${detection.label} · ${position}${confidence}`,'tag'));
+    }
+  }else{
+    const message=!detectorReady?`Object detector unavailable: ${detectorStatus||'status unknown'}.`:
+      !live?'No active camera stream.':
+      st.rejected_reason?`Latest analyzed frame rejected: ${st.rejected_reason}.`:
+      current?'No objects detected in the latest analyzed frame; this does not prove the view is clear.':
+      'Waiting for a fresh analyzed frame.';
+    list.append(node('span',message,'small'));
+  }
+  diagnostics.textContent=st.dropped
+    ?`${st.dropped} sampled frame(s) coalesced or dropped; ${st.rejected_frames||0} rejected by quality checks.`
+    :`${st.rejected_frames||0} frame(s) rejected by quality checks.`;
+}
 async function refresh(){
   if(!active||refreshing)return;refreshing=true;
   try{
@@ -55,10 +79,11 @@ async function refresh(){
     $('receivedCount').textContent=st.received||0;
     $('lastFrameTime').textContent=st.last_seen && st.received ? localTime(st.last_seen) : 'Waiting for video';
     $('savedCount').textContent=d.frames||0;$('analysisTime').textContent=st.analysis_ms==null?'—':(st.analysis_ms/1000).toFixed(1)+'s';$('qualityState').textContent=st.quality||'—';
+    showLiveDetections(st,live,status.analysis.objects);
     $('liveChip').textContent=live?'Live · '+device():'No active stream';
     if(live){if(previewDevice!==device()){previewDevice=device();$('liveImage').src=`/api/devices/${device()}/preview?t=${Date.now()}`;}$('liveImage').hidden=false;$('liveEmpty').hidden=true;}
     else {previewDevice='';$('liveImage').removeAttribute('src');$('liveImage').hidden=true;$('liveEmpty').hidden=false;}
-    $('dashboardStatus').textContent=`${status.ready?'Ready':'Loading models'} · Search: ${status.analysis.search} · ${status.answer_mode}`;
+    $('dashboardStatus').textContent=`${status.ready?'Ready':'Loading models'} · Search: ${status.analysis.search} · ${status.answer_mode} · ${status.processing.active_devices}/${status.processing.device_limit} active · detection queue ${status.processing.queue_size}/${status.processing.queue_capacity}`;
     $('retentionNote').textContent=`Frames and questions expire after ${status.retention_minutes} minutes. Downloaded dataset files remain on disk until you remove them.`;
   }catch(e){$('dashboardStatus').textContent=e.message;}
   finally{refreshing=false;}

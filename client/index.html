@@ -1,9 +1,607 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#116759"><title>World Lens · Camera assistant</title><link rel="stylesheet" href="/assets/style.css"><script defer src="/assets/common.js"></script><script defer src="/assets/camera.js"></script></head><body>
-<a class="skip" href="#appSection">Skip to assistant</a>
-<header><nav aria-label="Main navigation"><a class="brand" href="/"><span class="brandmark" aria-hidden="true">◉</span>World Lens</a><div class="links"><a class="active" aria-current="page" href="/">Assistant</a><a href="/dashboard">Dashboard</a></div></nav></header>
-<section id="loginSection" class="panel login"><div class="eyebrow">Your visual companion</div><h1>Connect to your server</h1><p class="small">Enter the access code printed in your VS Code terminal when the server starts.</p><form id="loginForm"><label for="accessCode">Access code</label><input type="password" id="accessCode" required autocomplete="current-password"><button class="primary" id="loginButton">Connect</button><p id="loginError" role="alert" class="notice"></p></form></section>
-<main id="appSection" hidden><div class="topline"><div><div class="eyebrow">Camera assistant</div><h1>A little more context.<br>A world you can ask about.</h1><p class="intro">Show the camera what’s around you. Ask a question, hear an observation, or revisit something you passed.</p></div><span class="chip" id="connectionChip">Camera off</span></div>
-<div class="layout"><section class="panel camera-panel" aria-labelledby="cameraTitle"><div class="panel-head"><h2 id="cameraTitle">Your view</h2><span class="small" id="deviceLabel"></span></div><div class="viewport"><div class="empty-camera" id="cameraEmpty"><span class="lens" aria-hidden="true">◎</span><strong>Start with your camera</strong>Choose your phone’s front or back camera, or a connected webcam.</div><video id="preview" autoplay playsinline muted aria-label="Camera preview" hidden></video></div><div class="controls"><div class="row" id="cameraActions"><button id="startCamera" class="primary">Start camera</button><button id="switchCamera" disabled>Switch front / back</button><button id="stopCamera" disabled>Stop</button></div><div class="field section"><label for="cameraSelect">Camera</label><select id="cameraSelect"><option value="">Automatic camera</option></select></div><label class="check"><input type="checkbox" id="obstacleAlerts" checked> Continuous spoken obstacle alerts (English)</label><p id="obstacleStatus" role="status">Positions refer to the camera image. Distances are unknown.</p><p id="cameraStatus" class="status" role="status">Camera access starts only when you press Start.</p></div></section>
-<div class="stack"><section class="panel" aria-labelledby="askTitle"><h2 id="askTitle">Ask about your surroundings</h2><div class="row field"><div><label for="language">Answer language</label><select id="language"><option value="en">English</option><option value="fr">Français</option><option value="ar">العربية</option></select></div><div><label for="questionMode">Look in</label><select id="questionMode"><option value="live">Live view</option><option value="recent">Recent frames</option><option value="search">Search memory</option></select></div></div><label for="understanding">Question processing</label><select id="understanding"><option value="auto">Automatic: details for items, labels and doors</option><option value="fast">Fast object observations</option><option value="detailed">Detailed local image + OCR (experimental)</option></select><form id="askForm"><label for="question">Your question</label><textarea id="question" maxlength="1000" placeholder="What is in front of me?" required></textarea><div class="row"><button id="micButton" type="button">Use microphone</button><button id="askButton" class="primary" type="submit">Ask</button></div></form><p id="speechStatus" class="small" role="status"></p><label class="check"><input type="checkbox" id="speakAnswers" checked> Read answers aloud</label><div class="answer" aria-live="polite"><div class="eyebrow">Answer</div><p id="answerText" class="answer-text">Your answer will appear here.</p><p id="answerMeta" class="answer-meta">Answers include the frames used as evidence.</p><div id="evidenceLinks" class="evidence-links"></div></div><div class="row section"><button id="repeatAnswer">Read again</button><button id="stopSpeech">Stop speaking</button></div><p id="answerNotice" class="notice"></p></section>
-<section class="panel"><h2>Session details</h2><div id="health" class="health"></div><p class="small" id="retentionNote"></p><button id="logoutButton">Disconnect</button></section></div></div><p class="boundary">ⓘ A classroom prototype. It does not judge route safety or identify people. Use your usual mobility aid. Record only people who agree.</p></main>
-<footer>World Lens · Multimedia Database &amp; Image Processing · 2026–2027</footer></body></html>
+
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta
+    name="viewport"
+    content="width=device-width, initial-scale=1.0"
+  >
+
+  <meta name="theme-color" content="#faf5f0">
+
+  <title>WorldLens | Visual Assistant</title>
+
+<link rel="stylesheet" href="/assets/style.css?v=3">
+
+  <script defer src="/assets/common.js"></script>
+  <script defer src="/assets/camera.js"></script>
+  <script defer src="/assets/handsfree.js"></script>
+</head>
+
+<body class="worldlens-home">
+
+  <a class="skip" href="#appSection">
+    Skip to assistant
+  </a>
+
+  <!-- HEADER -->
+
+  <header class="wl-header">
+    <nav class="wl-nav" aria-label="Main navigation">
+
+      <a href="/" class="wl-brand">
+        <span class="wl-logo" aria-hidden="true">◎</span>
+        <span>WorldLens</span>
+      </a>
+
+      <span class="wl-tagline">
+        Your visual assistant
+      </span>
+
+    </nav>
+  </header>
+
+
+  <!-- LOGIN -->
+
+  <section id="loginSection" class="wl-login" hidden>
+
+    <div class="wl-login-card">
+
+      <div class="wl-small-title">
+        WELCOME TO WORLDLENS
+      </div>
+
+      <h1>Connect to WorldLens</h1>
+
+      <p>
+        Enter the access code displayed
+        in your server terminal.
+      </p>
+
+      <form id="loginForm">
+
+        <label for="accessCode">
+          Access code
+        </label>
+
+        <input
+          type="password"
+          id="accessCode"
+          autocomplete="current-password"
+          required
+        >
+
+        <button
+          type="submit"
+          id="loginButton"
+          class="wl-primary"
+        >
+          Connect
+        </button>
+
+        <p
+          id="loginError"
+          class="notice"
+          role="alert"
+        ></p>
+
+      </form>
+
+    </div>
+
+  </section>
+
+
+  <!-- MAIN APPLICATION -->
+
+  <main id="appSection" class="wl-main" hidden>
+
+    <div class="wl-content">
+
+      <!-- CAMERA SECTION -->
+
+      <section
+        class="wl-camera-section"
+        aria-label="Live camera assistant"
+      >
+
+        <div class="wl-camera-frame">
+
+          <div class="wl-camera-background">
+
+            <div class="viewport wl-viewport">
+
+              <video
+                id="preview"
+                autoplay
+                playsinline
+                muted
+                aria-label="Live camera preview"
+                hidden
+              ></video>
+
+              <div
+                id="cameraEmpty"
+                class="wl-camera-empty"
+              >
+
+                <span
+                  class="wl-camera-symbol"
+                  aria-hidden="true"
+                >
+                  ◎
+                </span>
+
+                <p>Preparing camera...</p>
+
+              </div>
+
+            </div>
+
+          </div>
+
+
+          <!-- LIVE INDICATOR -->
+
+          <div class="wl-live-indicator">
+
+            <span
+              class="wl-live-dot"
+              aria-hidden="true"
+            ></span>
+
+            <span id="connectionChip">
+              Camera off
+            </span>
+
+          </div>
+
+
+          <!-- SWITCH CAMERA -->
+
+          <button
+            type="button"
+            id="switchCamera"
+            class="wl-switch-camera"
+            aria-label="Switch front or back camera"
+            disabled
+          >
+
+            <svg
+              width="24"
+              height="24"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+
+              <path d="M20 7h-9"></path>
+              <path d="m14 3-4 4 4 4"></path>
+
+              <path d="M4 17h9"></path>
+              <path d="m10 13 4 4-4 4"></path>
+
+            </svg>
+
+          </button>
+
+
+          <!-- CAMERA FRAME CORNERS -->
+
+          <span
+            class="wl-corner wl-top-left"
+            aria-hidden="true"
+          ></span>
+
+          <span
+            class="wl-corner wl-top-right"
+            aria-hidden="true"
+          ></span>
+
+          <span
+            class="wl-corner wl-bottom-left"
+            aria-hidden="true"
+          ></span>
+
+          <span
+            class="wl-corner wl-bottom-right"
+            aria-hidden="true"
+          ></span>
+
+        </div>
+
+
+        <!-- FLOATING VOICE PANEL -->
+
+        <section
+          class="wl-voice-card"
+          aria-labelledby="askTitle"
+        >
+
+          <div
+            class="wl-waveform"
+            aria-hidden="true"
+          >
+
+            <span></span>
+            <span></span>
+            <span></span>
+            <span></span>
+            <span></span>
+            <span></span>
+            <span></span>
+            <span></span>
+            <span></span>
+
+          </div>
+
+          <h1 id="askTitle">
+            Your voice assistant
+          </h1>
+
+          <p
+            id="speechStatus"
+            role="status"
+          >
+            Starting hands-free microphone...
+          </p>
+
+          <button
+            type="button"
+            id="micButton"
+            class="wl-voice-button"
+            aria-pressed="false"
+            aria-controls="speechStatus"
+          >
+            Start listening
+          </button>
+
+        </section>
+
+
+        <!-- ANSWER PANEL -->
+
+        <section
+          class="wl-answer-card"
+          aria-label="Spoken answer"
+        >
+
+          <div
+            class="wl-speaker-icon"
+            aria-hidden="true"
+          >
+
+            <svg
+              width="25"
+              height="25"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+
+              <path
+                d="M11 5 6 9H3v6h3l5 4V5Z"
+              ></path>
+
+              <path
+                d="M15 9a5 5 0 0 1 0 6"
+              ></path>
+
+              <path
+                d="M18 6a9 9 0 0 1 0 12"
+              ></path>
+
+            </svg>
+
+          </div>
+
+          <div class="wl-answer-content">
+
+            <p
+              id="answerText"
+              class="wl-answer-text"
+              aria-live="polite"
+            >
+              WorldLens is ready to describe
+              your surroundings.
+            </p>
+
+            <p
+              id="answerMeta"
+              class="wl-answer-meta"
+            ></p>
+
+          </div>
+
+        </section>
+
+
+        <!-- EVIDENCE AND STATUS -->
+
+        <div
+          id="evidenceLinks"
+          class="evidence-links"
+        ></div>
+
+        <p
+          id="answerNotice"
+          class="notice"
+          role="status"
+        ></p>
+
+        <p
+          id="cameraStatus"
+          class="wl-status"
+          role="status"
+        >
+          Waiting for camera...
+        </p>
+
+      </section>
+
+
+      <!-- ADDITIONAL CONTROLS -->
+
+      <details class="wl-extra-controls">
+
+        <summary>
+          Additional controls
+        </summary>
+
+        <div class="wl-control-content">
+
+          <h2>Camera controls</h2>
+
+          <div
+            class="row"
+            id="cameraActions"
+          >
+
+            <button
+              type="button"
+              id="startCamera"
+              class="primary"
+            >
+              Start camera
+            </button>
+
+            <button
+              type="button"
+              id="stopCamera"
+              disabled
+            >
+              Stop camera
+            </button>
+
+          </div>
+
+
+          <!-- CAMERA SELECTION -->
+
+          <div class="field section">
+
+            <label for="cameraSelect">
+              Camera device
+            </label>
+
+            <select id="cameraSelect">
+              <option value="">
+                Automatic camera
+              </option>
+            </select>
+
+          </div>
+
+
+          <!-- AUTOMATIC OBJECT ALERTS -->
+
+          <label class="check">
+
+            <input
+              type="checkbox"
+              id="obstacleAlerts"
+              checked
+            >
+
+            Continuous spoken object alerts
+
+          </label>
+
+          <p
+            id="obstacleStatus"
+            role="status"
+          >
+            Object positions are camera-relative.
+            Distances are unknown.
+          </p>
+
+          <p
+            id="deviceLabel"
+            class="small"
+          ></p>
+
+
+          <!-- MANUAL QUESTION FALLBACK -->
+
+          <h2>Ask a question</h2>
+
+          <form id="askForm">
+
+            <label for="question">
+              Your question
+            </label>
+
+            <textarea
+              id="question"
+              maxlength="1000"
+              placeholder="What is in front of me?"
+              required
+            ></textarea>
+
+            <button
+              type="submit"
+              id="askButton"
+              class="primary"
+            >
+              Ask
+            </button>
+
+          </form>
+
+
+          <!-- EXISTING JAVASCRIPT COMPATIBILITY -->
+
+          <div class="wl-compatibility-fields">
+
+            <label for="language">
+              Answer language
+            </label>
+
+            <select id="language">
+
+              <option value="en">
+                English
+              </option>
+
+              <option value="fr">
+                Français
+              </option>
+
+              <option value="ar">
+                العربية
+              </option>
+
+            </select>
+
+
+            <label for="questionMode">
+              Question mode
+            </label>
+
+            <select id="questionMode">
+
+              <option value="live">
+                Live view
+              </option>
+
+              <option value="recent">
+                Recent frames
+              </option>
+
+              <option value="search">
+                Search memory
+              </option>
+
+            </select>
+
+
+            <label for="understanding">
+              Analysis mode
+            </label>
+
+            <select id="understanding">
+
+              <option value="auto">
+                Automatic
+              </option>
+
+              <option value="fast">
+                Fast
+              </option>
+
+              <option value="detailed">
+                Detailed
+              </option>
+
+            </select>
+
+          </div>
+
+
+          <!-- SPOKEN ANSWERS -->
+
+          <label class="check">
+
+            <input
+              type="checkbox"
+              id="speakAnswers"
+              checked
+            >
+
+            Read answers aloud
+
+          </label>
+
+
+          <div class="row section">
+
+            <button
+              type="button"
+              id="repeatAnswer"
+            >
+              Repeat answer
+            </button>
+
+            <button
+              type="button"
+              id="stopSpeech"
+            >
+              Stop speaking
+            </button>
+
+          </div>
+
+
+          <!-- HEALTH STATUS -->
+
+          <div
+            id="health"
+            class="health"
+          ></div>
+
+          <p
+            id="retentionNote"
+            class="small"
+          ></p>
+
+
+          <!-- LOGOUT -->
+
+          <button
+            type="button"
+            id="logoutButton"
+          >
+            Disconnect
+          </button>
+
+        </div>
+
+      </details>
+
+
+      <!-- SAFETY NOTICE -->
+
+      <p class="wl-safety-note">
+
+        WorldLens is an assistive classroom prototype.
+        It cannot guarantee safe navigation or replace
+        a white cane or guide dog.
+
+      </p>
+
+    </div>
+
+  </main>
+
+</body>
+</html>

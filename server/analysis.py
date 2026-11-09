@@ -1,9 +1,76 @@
-from functools import lru_cache
 import threading
-import numpy as np
 import pytesseract
 from .config import ROOT
 from .compute import inference_device
+from .languages import LABELS
+
+
+WORLD_CLASSES = tuple(dict.fromkeys((
+    *LABELS,
+    'door', 'wall', 'stairs', 'steps', 'curb', 'ramp', 'railing',
+    'barrier', 'traffic cone', 'box', 'luggage', 'stroller',
+    'covered camera lens',
+    'hinged door', 'open door', 'closed door', 'wooden door', 'glass door',
+    'partially open door', 'door panel', 'a door opened inward', 'doorway',
+    'door frame', 'door handle', 'plain wall', 'interior wall', 'window',
+    'glass window', 'mirror', 'curtain', 'cabinet', 'cupboard', 'wardrobe',
+    'closet', 'bookshelf', 'bookcase', 'sofa', 'armchair', 'dresser',
+)))
+
+WORLD_CLASS_ALIASES = {
+    'hinged door': 'door',
+    'open door': 'door',
+    'closed door': 'door',
+    'wooden door': 'door',
+    'glass door': 'door',
+    'partially open door': 'door',
+    'door panel': 'door',
+    'a door opened inward': 'door',
+    'plain wall': 'wall',
+    'interior wall': 'wall',
+    'glass window': 'window',
+    'cupboard': 'cabinet',
+    'wardrobe': 'cabinet',
+    'closet': 'cabinet',
+    'bookcase': 'bookshelf',
+    'sofa': 'couch',
+    'armchair': 'chair',
+}
+DOOR_CUE_CLASSES = frozenset({
+    'door', 'hinged door', 'open door', 'closed door', 'wooden door',
+    'glass door', 'partially open door', 'door panel', 'a door opened inward',
+    'doorway', 'door frame', 'door handle',
+})
+ROOM_DETAIL_CLASSES = frozenset({
+    'window', 'glass window', 'mirror', 'curtain', 'cabinet', 'cupboard',
+    'wardrobe', 'closet', 'bookshelf', 'bookcase', 'sofa', 'armchair',
+    'dresser',
+})
+
+
+def _box_iou(first, second):
+    x1 = max(first[0], second[0])
+    y1 = max(first[1], second[1])
+    x2 = min(first[2], second[2])
+    y2 = min(first[3], second[3])
+    intersection = max(0, x2 - x1) * max(0, y2 - y1)
+    first_area = max(0, first[2] - first[0]) * max(0, first[3] - first[1])
+    second_area = max(0, second[2] - second[0]) * max(0, second[3] - second[1])
+    return intersection / max(1, first_area + second_area - intersection)
+
+
+def _merge_prompt_aliases(objects):
+    merged = []
+    for obj in sorted(objects, key=lambda item: item['confidence'], reverse=True):
+        if any(
+            existing['label'] == obj['label']
+            and _box_iou(existing['box'], obj['box']) >= .65
+            for existing in merged
+        ):
+            continue
+        merged.append(obj)
+    return merged
+
 
 class Analyzer:
     def __init__(self, settings):
@@ -14,8 +81,6 @@ class Analyzer:
         self.languages = ''
         self.lock = threading.Lock()
         self.detector_lock = threading.Lock()
-        # Cache only public detector labels. OCR and user questions can contain private text.
-        self.encode_labels = lru_cache(maxsize=128)(self.encode)
         self.status = {'ocr':'loading','objects':'loading','search':'loading'}
 
     def warmup(self):
@@ -29,14 +94,15 @@ class Analyzer:
             self.status['compute'] = self.device or 'PyTorch unavailable'
         if self.settings.vision:
             try:
-                from ultralytics import YOLO
-                weights = ROOT/'models/yolov8n.pt'
+                from ultralytics import YOLOWorld
+                weights = ROOT/'models/yolov8s-worldv2.pt'
                 if not weights.exists():
-                    raise FileNotFoundError('Run python scripts/setup_models.py')
-                self.model = YOLO(str(weights))
-                self.status['objects'] = 'YOLOv8n ready'
+                    raise FileNotFoundError('models/yolov8s-worldv2.pt is missing')
+                self.model = YOLOWorld(str(weights))
+                self.model.set_classes(list(WORLD_CLASSES))
+                self.status['objects'] = f'YOLO-World ready ({len(WORLD_CLASSES)} classes)'
             except Exception as e:
-                self.status['objects'] = f'unavailable: {type(e).__name__}; install requirements-vision.txt'
+                self.status['objects'] = f'unavailable: {type(e).__name__}: {str(e)[:160]}'
         else:
             self.status['objects'] = 'disabled'
         if self.settings.semantic:
@@ -69,15 +135,30 @@ class Analyzer:
         if self.model:
             try:
                 with self.detector_lock:
-                    result = self.model(image,verbose=False,conf=0.45,device=self.device)[0]
-                objects = [{'label':self.model.names[int(b.cls.item())], 'confidence':round(float(b.conf.item()),3),
-                            'box':[round(float(n),1) for n in b.xyxy[0].tolist()]} for b in result.boxes]
+                    result = self.model(image,verbose=False,conf=0.10,imgsz=640,device=self.device)[0]
+                candidates = []
+                for box in result.boxes:
+                    prompt_label = self.model.names[int(box.cls.item())]
+                    confidence = float(box.conf.item())
+                    minimum = (
+                        .10 if prompt_label in DOOR_CUE_CLASSES else
+                        .18 if prompt_label in ROOM_DETAIL_CLASSES else
+                        .25
+                    )
+                    if confidence < minimum:
+                        continue
+                    candidates.append({
+                        'label': WORLD_CLASS_ALIASES.get(prompt_label, prompt_label),
+                        'confidence': round(confidence, 3),
+                        'box': [round(float(n), 1) for n in box.xyxy[0].tolist()],
+                    })
+                objects = _merge_prompt_aliases(candidates)
+                self.status['objects'] = f'YOLO-World ready ({len(WORLD_CLASSES)} classes)'
             except Exception as e:
-                self.status['objects'] = f'detection error: {type(e).__name__}'
+                self.status['objects'] = f'detection error: {type(e).__name__}: {str(e)[:160]}'
         combined = ' '.join([text]+[o['label'] for o in objects])
         if fast:
-            labels = ' '.join(sorted({obj['label'] for obj in objects}))
-            embedding = self.encode_labels(labels) if labels else None
+            embedding = None
         else:
             embedding = self.encode(combined)
         return text, objects, combined, embedding

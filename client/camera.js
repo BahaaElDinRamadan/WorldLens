@@ -1,10 +1,19 @@
 'use strict';
 let device = sessionStorage.getItem('worldlens-device');
 if (!device) { device = 'device-' + crypto.randomUUID().slice(0,8); sessionStorage.setItem('worldlens-device',device); }
-let stream=null, peer=null, facing='environment', busy=false, active=false, timer=null, recognition=null, listening=false;
+let stream=null, peer=null, facing='environment', busy=false, active=false, timer=null;
+let reconnectTimer=null, recoveryTimer=null, reconnectAttempts=0;
 let actualDevice='', startupGeneration=0, speechText='', speechLanguage='en';
 let alertId=0, alertState='', alertAt=0, alertPolling=false;
+let cameraStartedAt=0;
 const languageCodes={en:'en-US',fr:'fr-FR',ar:'ar-LB'};
+function connectionAlert(lang) {
+  return {
+    en:'Camera disconnected. Obstacle assistance is unavailable.',
+    fr:'Caméra déconnectée. L’aide à la détection des obstacles est indisponible.',
+    ar:'الكاميرا غير متصلة. مساعدة اكتشاف العوائق غير متاحة.'
+  }[lang]||'Camera disconnected. Obstacle assistance is unavailable.';
+}
 function status(text,error=false) { $('cameraStatus').textContent=text; $('cameraStatus').classList.toggle('error',error); }
 function controls() {
   $('startCamera').disabled=busy || !!stream;
@@ -14,16 +23,48 @@ function controls() {
 }
 function stopLocal() {
   startupGeneration++;
-  alertId=0; alertState=''; window.speechSynthesis?.cancel();
+  alertId=0; alertState='';
+  clearTimeout(recoveryTimer); recoveryTimer=null;
   if (peer) { peer.onconnectionstatechange=null; peer.close(); peer=null; }
   if (stream) { stream.getTracks().forEach(t=>t.stop()); stream=null; }
   $('preview').srcObject=null; $('preview').hidden=true; $('cameraEmpty').hidden=false;
   $('connectionChip').textContent='Camera off'; controls();
 }
-async function stopCamera() {
+function clearReconnect() {
+  clearTimeout(reconnectTimer); reconnectTimer=null;
+  clearTimeout(recoveryTimer); recoveryTimer=null;
+}
+function queueReconnect(selection, exactFacing) {
+  if (!active || reconnectTimer) return;
+  if (reconnectAttempts >= 3) {
+    status('Automatic reconnection failed. Check Wi-Fi and camera permissions, then press Start.',true);
+    return;
+  }
+  const delay=Math.min(1000*2**reconnectAttempts,8000);
+  reconnectAttempts++;
+  status(`Camera connection lost. Reconnecting in ${Math.ceil(delay/1000)}s…`,true);
+  const retry=()=>{
+    reconnectTimer=null;
+    if(!active || stream) return;
+    if(busy) { reconnectTimer=setTimeout(retry,500); return; }
+    void startCamera(selection,exactFacing,true);
+  };
+  reconnectTimer=setTimeout(retry,delay);
+}
+function recoverConnection(pc, selection, exactFacing) {
+  if(peer!==pc) return;
   stopLocal();
-  try { await post(`/devices/${device}/stop`); } catch {}
-  status('Camera stopped. Stored history expires automatically.');
+  post(`/devices/${device}/stop`).catch(()=>{});
+  speak(connectionAlert($('language').value));
+  queueReconnect(selection,exactFacing);
+}
+async function stopCamera(disconnected=false) {
+  clearReconnect();
+  reconnectAttempts=0;
+  stopLocal();
+  try { await post(`/devices/${device}/stop`); }
+  catch(e) { status(`Camera stopped locally, but server cleanup failed: ${e.message}`,true); return; }
+  if(!disconnected) status('Camera stopped. Stored history expires automatically.');
 }
 function waitForIce(pc) {
   if (pc.iceGatheringState==='complete') return Promise.resolve();
@@ -42,8 +83,9 @@ async function cameras() {
   devices.forEach((d,i)=>{const option=node('option',d.label||`Camera ${i+1}`);option.value=d.deviceId;$('cameraSelect').append(option);});
   $('cameraSelect').value=actualDevice||current;
 }
-async function startCamera(selection='', exactFacing=null) {
+async function startCamera(selection='', exactFacing=null, automatic=false) {
   if (busy) return;
+  if(!automatic) { clearReconnect(); reconnectAttempts=0; }
   busy=true; controls();
   const restore=actualDevice, previousFacing=facing;
   let restored=false;
@@ -64,6 +106,7 @@ async function startCamera(selection='', exactFacing=null) {
       } else throw e;
     }
     if (generation!==startupGeneration) { stream.getTracks().forEach(t=>t.stop());stream=null;return; }
+    cameraStartedAt=Date.now();
     const track=stream.getVideoTracks()[0], settings=track.getSettings();
     actualDevice=settings.deviceId||'';
     facing=settings.facingMode||(restored?previousFacing:(exactFacing||facing));
@@ -79,11 +122,21 @@ async function startCamera(selection='', exactFacing=null) {
     pc.onconnectionstatechange=()=>{
       if (peer!==pc) return;
       $('connectionChip').textContent=pc.connectionState==='connected'?'Live · WebRTC':pc.connectionState;
-      if(pc.connectionState==='connected') status(restored?'Requested facing camera unavailable; streaming the previous camera.':`Streaming ${track.label || 'camera'} to your server.`,restored);
-      if(['failed','closed'].includes(pc.connectionState)) { stopLocal(); speak('Camera disconnected. Obstacle assistance is unavailable.'); status('Connection lost. Press Start to reconnect. For phone access, check Wi-Fi and firewall settings.',true); }
-      if(pc.connectionState==='disconnected') status('Connection interrupted. Waiting for recovery…',true);
+      if(pc.connectionState==='connected') {
+        reconnectAttempts=0;
+        clearTimeout(recoveryTimer);recoveryTimer=null;
+        status(restored?'Requested facing camera unavailable; streaming the previous camera.':`Streaming ${track.label || 'camera'} to your server.`,restored);
+      }
+      if(['failed','closed'].includes(pc.connectionState)) recoverConnection(pc,selection,exactFacing);
+      if(pc.connectionState==='disconnected') {
+        status('Connection interrupted. Waiting for recovery…',true);
+        clearTimeout(recoveryTimer);
+        recoveryTimer=setTimeout(()=>{
+          if(peer===pc && pc.connectionState==='disconnected') recoverConnection(pc,selection,exactFacing);
+        },8000);
+      }
     };
-    track.onended=()=>{if(stream){stopCamera();speak('Camera disconnected. Obstacle assistance is unavailable.');status('Camera became unavailable. Check camera permissions and press Start.',true);}};
+    track.onended=()=>{if(stream){recoverConnection(pc,selection,exactFacing);status('Camera track ended. Checking whether it can reconnect…',true);}};
     await pc.setLocalDescription(await pc.createOffer()); await waitForIce(pc);
     const answer=await post('/rtc/offer',{sdp:pc.localDescription.sdp,type:pc.localDescription.type,device});
     await pc.setRemoteDescription(answer);
@@ -92,27 +145,18 @@ async function startCamera(selection='', exactFacing=null) {
     stopLocal();
     const messages={NotAllowedError:'Camera permission was denied. Allow camera access in browser settings, then try again.',NotReadableError:'Camera is busy. Close other camera apps and retry.',NotFoundError:'No camera was found on this device.',OverconstrainedError:'That camera is unavailable. Choose another camera.'};
     status(messages[e.name]||e.message,true);
+    if(automatic && !['NotAllowedError','NotReadableError','NotFoundError','OverconstrainedError'].includes(e.name)) queueReconnect(selection,exactFacing);
   } finally { busy=false; controls(); }
 }
-function speak(text, lang=$('language').value) {
+function speak(text, lang=$('language').value, kind='alert') {
+  if (window.queueWorldLensSpeech) {
+    window.queueWorldLensSpeech(text,lang,kind);
+    return;
+  }
   if (!('speechSynthesis' in window)) { $('speechStatus').textContent='Speech output is unavailable in this browser.'; return; }
-  speechSynthesis.cancel();
   const utterance=new SpeechSynthesisUtterance(text);
-  utterance.lang=languageCodes[lang];utterance.rate=.95;
-  const voice=speechSynthesis.getVoices().find(v=>v.lang.startsWith(lang));
-  if(voice) utterance.voice=voice;
-  else $('speechStatus').textContent='Install a system voice for the selected language if playback is unavailable.';
+  utterance.lang=languageCodes[lang]||'en-US';utterance.rate=.95;
   speechSynthesis.speak(utterance);
-}
-function setupSpeech() {
-  const Recognition=window.SpeechRecognition||window.webkitSpeechRecognition;
-  if(!Recognition) { $('micButton').disabled=true;$('speechStatus').textContent='Voice input is unavailable in this browser. Type your question instead.';return; }
-  recognition=new Recognition(); recognition.continuous=false;recognition.interimResults=false;
-  recognition.onstart=()=>{listening=true;$('micButton').textContent='Stop listening';$('speechStatus').textContent='Listening…';};
-  recognition.onend=()=>{listening=false;$('micButton').textContent='Use microphone';};
-  recognition.onresult=event=>{$('question').value=event.results[0][0].transcript;$('speechStatus').textContent='Review your question, then press Ask.';};
-  recognition.onerror=event=>{$('speechStatus').textContent=`Voice input: ${event.error}. You can type instead.`;};
-  $('speechStatus').textContent='Voice recognition may use your browser’s online speech service.';
 }
 async function poll() {
   if(!active) return;
@@ -130,28 +174,24 @@ $('startCamera').onclick=()=>startCamera($('cameraSelect').value);
 $('stopCamera').onclick=stopCamera;
 $('switchCamera').onclick=()=>startCamera('',facing==='user'?'environment':'user');
 $('cameraSelect').onchange=()=>{if(stream)startCamera($('cameraSelect').value);};
-$('micButton').onclick=()=>{
-  if(!recognition)return;
-  if(listening)recognition.stop();
-  else { window.speechSynthesis?.cancel();recognition.lang=languageCodes[$('language').value];try{recognition.start();}catch{} }
-};
 $('askForm').onsubmit=async event=>{
   event.preventDefault(); if(!$('question').value.trim())return;
+  window.pauseWorldLensListening?.();
   $('askButton').disabled=true;$('answerText').textContent='Looking at the available evidence…';$('answerNotice').textContent='';
   try {
     const result=await post('/ask',{device,question:$('question').value.trim(),lang:$('language').value,mode:$('questionMode').value,understanding:$('understanding').value});
-    speechText=result.text;speechLanguage=result.speech_lang||$('language').value;$('answerText').textContent=result.text;$('answerText').dir=$('language').value==='ar'?'rtl':'auto';
+    speechText=result.spoken_text||result.text;speechLanguage=result.speech_lang||$('language').value;$('answerText').textContent=result.text;$('answerText').dir=$('language').value==='ar'?'rtl':'auto';
     $('answerMeta').textContent=`${result.engine} · ${(result.latency_ms/1000).toFixed(1)}s · ${result.uncertain?'Uncertain / limited evidence':'Model assessment, not verified'}`;
     $('answerNotice').textContent=result.notice;evidenceLinks(result.frames,$('evidenceLinks'));
-    if($('speakAnswers').checked)speak(result.text,speechLanguage);
+    if($('speakAnswers').checked)speak(speechText,speechLanguage,'response');
   } catch(e) {$('answerText').textContent=e.message;}
-  finally {$('askButton').disabled=false;}
+  finally {$('askButton').disabled=false;window.resumeWorldLensListening?.();}
 };
-$('repeatAnswer').onclick=()=>{if(speechText)speak(speechText,speechLanguage);};
+$('repeatAnswer').onclick=()=>{if(speechText)speak(speechText,speechLanguage,'response');};
 $('stopSpeech').onclick=()=>window.speechSynthesis?.cancel();
-window.addEventListener('authlost',()=>{active=false;clearInterval(timer);stopLocal();recognition?.abort();window.speechSynthesis?.cancel();});
-window.addEventListener('pagehide',()=>{stopLocal();fetch(`/api/devices/${device}/stop`,{method:'POST',keepalive:true}).catch(()=>{});});
-initialize(async()=>{active=true;$('deviceLabel').textContent=device;setupSpeech();await poll();clearInterval(timer);timer=setInterval(poll,5000);});
+window.addEventListener('authlost',()=>{active=false;clearReconnect();clearInterval(timer);stopLocal();window.stopWorldLensHandsFree?.();window.speechSynthesis?.cancel();});
+window.addEventListener('pagehide',()=>{active=false;clearReconnect();stopLocal();fetch(`/api/devices/${device}/stop`,{method:'POST',keepalive:true}).catch(()=>{});});
+initialize(async()=>{active=true;$('deviceLabel').textContent=device;await poll();clearInterval(timer);timer=setInterval(poll,5000);if(!stream && !busy)void startCamera();void window.startWorldLensHandsFree?.();});
 
 async function pollAssistance() {
   if (!active || !stream || alertPolling || !$('obstacleAlerts').checked) return;
@@ -161,7 +201,8 @@ async function pollAssistance() {
   alertPolling=true;
   const generation=startupGeneration;
   try {
-    const data=await api(`/devices/${device}/assistance`);
+    const lang=$('language').value;
+    const data=await api(`/devices/${device}/assistance?lang=${encodeURIComponent(lang)}`);
     if (!stream || generation!==startupGeneration) return;
     let text='';
     if(data.state!=='active') {
@@ -169,20 +210,26 @@ async function pollAssistance() {
     } else if(data.event && data.event.id!==alertId) text=data.event.text;
     if(text) {
       $('obstacleStatus').textContent=text;
-      if('SpeechSynthesisUtterance' in window && !listening && !$('askButton').disabled && !window.speechSynthesis?.speaking) {
+      if(data.state==='disconnected' && Date.now()-cameraStartedAt<10000 && peer?.connectionState!=='failed') {
+        $('obstacleStatus').textContent='Connecting the camera to WorldLens…';
+      } else {
         alertState=data.state; alertAt=Date.now();
         if(data.event) alertId=data.event.id;
-        const utterance=new SpeechSynthesisUtterance(text); utterance.lang='en-US';
-        window.speechSynthesis?.speak(utterance);
+        window.queueWorldLensSpeech?.(text,lang,'alert');
       }
     } else alertState=data.state;
   } catch(e) {
     if(stream && Date.now()-alertAt>20000) {
-      alertAt=Date.now(); const text='Connection to server lost. Obstacle assistance unavailable.';
+      alertAt=Date.now();
+      const text={
+        en:'Connection to server lost. Obstacle assistance is unavailable.',
+        fr:'Connexion au serveur perdue. L’aide aux obstacles est indisponible.',
+        ar:'انقطع الاتصال بالخادم. مساعدة اكتشاف العوائق غير متاحة.'
+      }[$('language').value]||'Connection to server lost. Obstacle assistance is unavailable.';
       $('obstacleStatus').textContent=text;
-      if('SpeechSynthesisUtterance' in window && !window.speechSynthesis?.speaking) { const u=new SpeechSynthesisUtterance(text); u.lang='en-US'; window.speechSynthesis?.speak(u); }
+      window.queueWorldLensSpeech?.(text,$('language').value,'alert');
     }
   } finally { alertPolling=false; }
 }
 setInterval(pollAssistance,1000);
-$('obstacleAlerts').onchange=()=>{if(!$('obstacleAlerts').checked)window.speechSynthesis?.cancel();};
+$('obstacleAlerts').onchange=()=>{if(!$('obstacleAlerts').checked)window.clearWorldLensAlerts?.();};

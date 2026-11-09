@@ -11,11 +11,13 @@ from PIL import Image
 from .config import ROOT
 from .ocr import read_label
 from .obstacles import object_summary
+from .languages import LABELS, PLACES
 
-DETAIL_Q = re.compile(r'\b(door|mirror|window|glass|cushion|clothes|clothing|perfume|deodorant|medicine|medication|packaging|label|item)\b|what is this|what.s this|read.*text',re.I)
-MEDICINE = re.compile(r'\b(medicine|medication|tablets?|capsules?|pills?|drugs?|dosage|dose|pharmacy|paracetamol|ibuprofen|aspirin|prescription)\b|\b\d+\s*(mg|mcg)\b', re.I)
+DETAIL_Q = re.compile(r'\b(door|porte|mirror|window|glass|cushion|clothes|clothing|perfume|deodorant|medicine|medication|packaging|label|item)\b|باب|بواب|ما هذا|ما هذه|what is this|what.s this|read.*text',re.I)
+MEDICINE = re.compile(r'\b(medicine|medication|tablets?|capsules?|pills?|drugs?|dosage|dose|pharmacy|paracetamol|ibuprofen|aspirin|prescription|médicament|comprimés?|gélules?|ordonnance)\b|دواء|أدوية|حبوب|جرعة|\b\d+\s*(mg|mcg)\b', re.I)
 PRODUCT = re.compile(r'\b(bottle|water|perfume|parfum|deodorant|antiperspirant|container)\b', re.I)
 DOOR_STATES = ('open', 'closed', 'partially open', 'unknown')
+DOOR_WORDS = re.compile(r'\bdoor\b|\bporte\b|باب|بواب', re.I)
 
 
 def product_type(text):
@@ -98,19 +100,39 @@ class SceneUnderstanding:
         with Image.open(io.BytesIO(image_bytes)) as original:
             ocr=read_label(original.convert('RGB'))
         text=ocr['text']
-        result={'text':'','speech_lang':'en','engine':'detailed local OCR','uncertain':True,'notice':'Experimental observations; verify details. '+ocr['status'], 'door_state':'unknown','product_type':'unknown','visible_text':text,'ocr_status':ocr['status'],'detail_latency_ms':None}
+        result={'text':'','speech_lang':lang,'engine':'detailed local OCR','uncertain':True,'notice':'Experimental observations; verify details. '+ocr['status'], 'door_state':'unknown','product_type':'unknown','visible_text':text,'ocr_status':ocr['status'],'detail_latency_ms':None}
         if frame.get('ts'):
             result['notice']+=' Evidence is a captured frame, not a current passage assessment.'
-        label=('Visible packaging/text (OCR may be wrong): '+text+'. ') if text else 'No readable label text was found. '
+        label=({
+            'en':'Visible packaging/text (OCR may be wrong): ',
+            'fr':'Texte visible (la reconnaissance peut être erronée) : ',
+            'ar':'النص الظاهر (قد تكون قراءته غير دقيقة): ',
+        }[lang]+text+'. ') if text else {
+            'en':'No readable label text was found. ',
+            'fr':'Aucun texte lisible n’a été détecté. ',
+            'ar':'لم يُعثر على نص واضح للقراءة. ',
+        }[lang]
         # Do not send medication questions through generative appearance inference.
         if MEDICINE.search(question+' '+text):
-            result['spoken_text']='Medicine unconfirmed. Ask a pharmacist.'
-            result['text']=label+'Medicine identity, strength and dosage are unconfirmed. I cannot identify medicine or recommend a dose from appearance; verify the packaging with a pharmacist or trusted person.'
+            result['spoken_text']={
+                'en':'Medicine unconfirmed. Ask a pharmacist.',
+                'fr':'Médicament non confirmé. Demandez conseil à un pharmacien.',
+                'ar':'لم يتم التأكد من الدواء. استشر صيدلياً.',
+            }[lang]
+            result['text']=label+{
+                'en':'Medicine identity, strength and dosage are unconfirmed. I cannot identify medicine or recommend a dose from appearance; verify the packaging with a pharmacist or trusted person.',
+                'fr':"L’identité, le dosage et la posologie du médicament ne sont pas confirmés. Je ne peux pas l’identifier ni recommander une dose à partir de son apparence ; vérifiez l’emballage avec un pharmacien ou une personne de confiance.",
+                'ar':'لم يتم تأكيد هوية الدواء أو تركيزه أو جرعته. لا أستطيع تحديد الدواء أو اقتراح جرعة من مظهره؛ تحقّق من العبوة مع صيدلي أو شخص موثوق.',
+            }[lang]
             return result
         kind=product_type(text)
         result['product_type']=kind
-        is_door=bool(re.search(r'\bdoor\b',question,re.I))
-        prompt=("Inspect the visible door leaf, frame and gap. Start with exactly one state: open, closed, partially open, unknown. Then one short sentence describing the visible evidence. Use unknown if no door or if reflection, glass, darkness or occlusion makes the state unclear. Never declare a passage safe." if is_door else "Describe only the main visible item or scene in one short sentence. Do not identify medicine, contents of containers or people. Do not estimate distances or provide directions. Distinguish mirrors from windows only when visible evidence supports it; otherwise say unknown. Question: "+question[:500])
+        is_door=bool(DOOR_WORDS.search(question))
+        language={'en':'English','fr':'French','ar':'Arabic'}[lang]
+        prompt=(
+            "Inspect the visible door leaf, frame and gap. Begin with exactly one English state keyword: open, closed, partially open, or unknown. After it, give one short sentence in "+language+" describing visible evidence. Use unknown if no door or if reflection, glass, darkness or occlusion makes the state unclear. Never declare a passage safe."
+            if is_door else "Describe only the main visible item or scene in one short sentence in "+language+". Do not identify medicine, contents of containers or people. Do not estimate distances or provide directions. Distinguish mirrors from windows only when visible evidence supports it; otherwise say unknown. Question: "+question[:500]
+        )
         raw=''
         if self.settings.detail_model:
             try:
@@ -129,9 +151,64 @@ class SceneUnderstanding:
         if is_door:
             state=door_state(raw)
             if re.search(r'\b(mirror|reflection|transparent|unclear|cannot|no door)\b',question+' '+raw,re.I): state='unknown'
-            result['spoken_text'] = 'Door state unclear.' if state == 'unknown' else f'Door appears {state}.'
+            detector_objects=sorted(
+                (obj for obj in frame.get('objects',[]) if obj.get('label') in {
+                    'door','wall','doorway','door frame','door handle','window','mirror',
+                }),
+                key=lambda obj: obj.get('confidence') if isinstance(obj.get('confidence'),(int,float)) else 0,
+                reverse=True,
+            )
+            wall_confidence=max(
+                (obj.get('confidence') if isinstance(obj.get('confidence'),(int,float)) else 0
+                 for obj in detector_objects if obj.get('label')=='wall'),
+                default=0,
+            )
+            door_confidence=max(
+                (obj.get('confidence') if isinstance(obj.get('confidence'),(int,float)) else 0
+                 for obj in detector_objects if obj.get('label')=='door'),
+                default=0,
+            )
+            disagreement=wall_confidence>=.25 and wall_confidence>door_confidence
+            if disagreement:
+                state='unknown'
+            result['detector_objects']=[
+                {'label':obj.get('label'),'confidence':obj.get('confidence'),'box':obj.get('box')}
+                for obj in detector_objects[:5]
+            ]
+            result['detector_disagreement']=disagreement
+            localized_candidates=[]
+            for obj in detector_objects[:5]:
+                name=LABELS.get(obj['label'],{}).get(lang,obj['label'])
+                confidence=obj.get('confidence')
+                localized_candidates.append(
+                    f"{name} ({confidence:.2f})" if isinstance(confidence,(int,float)) else name
+                )
+            detector_note=(
+                {
+                    'en':'Unverified detector candidates: ',
+                    'fr':'Candidats non confirmés du détecteur : ',
+                    'ar':'توقعات الكاشف غير المؤكدة: ',
+                }[lang]+', '.join(localized_candidates)+'. '
+            ) if localized_candidates else ''
+            state_text={
+                'en': {'open':'open','closed':'closed','partially open':'partially open','unknown':'unknown'},
+                'fr': {'open':'ouverte','closed':'fermée','partially open':'partiellement ouverte','unknown':'indéterminé'},
+                'ar': {'open':'مفتوح','closed':'مغلق','partially open':'مفتوح جزئياً','unknown':'غير معروف'},
+            }[lang][state]
+            result['spoken_text']={
+                'en': ('Door state unclear.' if state == 'unknown' else f'The door appears {state_text}.')+
+                      ((' Detector candidates: '+', '.join(localized_candidates)+'.') if localized_candidates else ''),
+                'fr': ('État de la porte indéterminé.' if state == 'unknown' else f'La porte semble {state_text}.')+
+                      ((' Candidats du détecteur : '+', '.join(localized_candidates)+'.') if localized_candidates else ''),
+                'ar': ('حالة الباب غير معروفة.' if state == 'unknown' else f'يبدو أن الباب {state_text}.')+
+                      ((' توقعات الكاشف: '+', '.join(localized_candidates)+'.') if localized_candidates else ''),
+            }[lang]
             result['door_state']=state
-            result['text']='Door state: '+state+'. '+('This is an unverified visual assessment. ' if state!='unknown' else 'The visible door state could not be established. ')+label+'An open door does not establish a safe passage; path safety is unconfirmed.'
+            result['text']={
+                'en': f'Door state: {state_text}. '+('This is an unverified visual assessment. ' if state!='unknown' else 'The visible door state could not be established. ')+detector_note+label+'An open door does not establish a safe passage; path safety is unconfirmed.',
+                'fr': f'État de la porte : {state_text}. '+('Cette évaluation visuelle n’est pas vérifiée. ' if state!='unknown' else 'L’état visible de la porte n’a pas pu être établi. ')+detector_note+label+'Une porte ouverte ne prouve pas que le passage est sûr.',
+                'ar': f'حالة الباب: {state_text}. '+('هذا تقييم بصري غير مؤكد. ' if state!='unknown' else 'تعذر تحديد حالة الباب من الصورة. ')+detector_note+label+'الباب المفتوح لا يعني أن المرور آمن.',
+            }[lang]
         else:
             # Container content/type requires readable label evidence, never shape/color.
             if PRODUCT.search(raw+' '+question) or any(o['label']=='bottle' for o in frame['objects']):
@@ -139,17 +216,34 @@ class SceneUnderstanding:
                 result['text']=label+('Label text suggests '+kind+' packaging; actual contents are unconfirmed.' if kind!='unknown' else 'Container/product type is unknown; show its readable front label. Appearance alone cannot distinguish water, perfume or deodorant.')
             else:
                 # Generated text remains unverified. Do not voice route-safety claims.
-                blocked=MEDICINE.search(raw) or re.search(r'\b(safe|safely|walk|cross|dosage|meters?|metres?|feet)\b',raw,re.I)
-                observed = object_summary(frame['objects'])
+                blocked=MEDICINE.search(raw) or re.search(r'\b(safe|safely|walk|cross|dosage|meters?|metres?|feet|sûr|sécurité|marcher|traverser)\b|آمن|بأمان|اعبر|أمشي',raw,re.I)
+                observed = object_summary(frame['objects']) if lang == 'en' else ' '.join(
+                    (LABELS.get(obj['label'], {}).get(lang, obj['label'])+' '+
+                     PLACES[lang].get('ahead' if obj.get('position') == 'center' else obj.get('position'), ''))
+                    .strip()
+                    for obj in frame['objects'][:2]
+                )
                 if raw and not blocked:
-                    result['text'] = (observed + ' ' if observed else '') + 'Possible detail: ' + raw.rstrip('.') + '.'
+                    result['text'] = (observed + ' ' if observed else '') + {
+                        'en':'Possible detail: ', 'fr':'Détail possible : ', 'ar':'تفصيل محتمل: ',
+                    }[lang] + raw.rstrip('.') + '.'
                 else:
-                    result['text'] = (observed + ' I cannot confirm finer details.' if observed
-                                      else 'I cannot identify the scene from this frame.')
-                result['spoken_text'] = ('Possible detail: ' + raw.rstrip('.') + '.') if raw and not blocked else (observed or 'I cannot tell.')
+                    result['text'] = (observed + ' '+{
+                        'en':'I cannot confirm finer details.',
+                        'fr':'Je ne peux pas confirmer davantage de détails.',
+                        'ar':'لا أستطيع تأكيد تفاصيل إضافية.',
+                    }[lang] if observed else {
+                        'en':'I cannot identify the scene from this frame.',
+                        'fr':'Je ne peux pas identifier la scène dans cette image.',
+                        'ar':'لا أستطيع تحديد المشهد في هذه الصورة.',
+                    }[lang])
+                result['spoken_text'] = ({
+                    'en':'Possible detail: ', 'fr':'Détail possible : ', 'ar':'تفصيل محتمل: ',
+                }[lang]+raw.rstrip('.')+'.') if raw and not blocked else (observed or {
+                    'en':'I cannot tell.', 'fr':'Je ne peux pas le déterminer.', 'ar':'لا أستطيع التحديد.',
+                }[lang])
                 if not raw or blocked:
                     result['engine'] = 'object detector' if observed else 'no detailed evidence'
             if re.search(r'\b(mirror|glass|window|reflection)\b',question+' '+raw,re.I):
                 result['text']+=' Reflections and transparency can mislead this model; surface type and passage safety are unconfirmed.'
-        if lang!='en': result['notice']+=' Experimental detailed descriptions currently use English.'
         return result

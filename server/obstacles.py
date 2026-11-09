@@ -1,8 +1,17 @@
 """Image-space observations and per-device short-lived obstacle tracking. No ranging."""
 
+HAZARD_PRIORITY = {
+    'stairs': 5, 'steps': 5, 'curb': 5, 'barrier': 5, 'wall': 5,
+    'person': 4, 'car': 4, 'truck': 4, 'bus': 4, 'motorcycle': 4,
+    'bicycle': 4, 'door': 4, 'railing': 4, 'ramp': 4, 'stroller': 4,
+    'chair': 2, 'couch': 2, 'dining table': 2, 'bed': 2, 'bench': 2,
+    'suitcase': 2, 'backpack': 2, 'box': 2, 'luggage': 2,
+    'traffic cone': 3,
+}
+
 def describe(objects):
     if not objects:
-        return "No obstacle detected in the camera view; path safety is unconfirmed."
+        return "No obstacle is currently detected in the camera view; the view may still be incomplete and path safety is unconfirmed."
     items = sorted(objects, key=lambda o: (o.get('position') == 'center', o.get('area_ratio', 0)), reverse=True)
     return "Detected in the camera view: " + "; ".join(dict.fromkeys(o['label'] + " " + o.get('position', 'position unknown') + (", occupies a large part of the view" if o.get('area_ratio', 0) > .25 else "") for o in items[:5])) + ". Distances and path safety are unconfirmed."
 
@@ -67,12 +76,20 @@ class ObstacleTracker:
             expanding = area >= .06 and area >= 1.25 * t['object'].get('area_ratio', 0)
             t.update(object=o, seen=now, hits=t['hits']+1)
             finding = now < self.find_chair_until and o['label'] == 'chair'
-            central = o.get('position') == 'center' and (area >= .12 or expanding)
+            center = o.get('position') == 'center'
+            relevant = o['label'] in HAZARD_PRIORITY
+            central = center and (area >= .10 or expanding)
+            side_hazard = relevant and not center and area >= .08
             changed = moved or area >= 1.5 * t['spoken_area']
-            if (finding or central) and t['hits'] >= 2 and (t['spoken'] < 0 or changed and now-t['spoken'] >= 5):
+            if (finding or central or side_hazard) and t['hits'] >= 2 and (t['spoken'] < 0 or changed and now-t['spoken'] >= 5):
                 candidates.append(t)
         if candidates and now-self.last_alert >= 4:
-            t = max(candidates, key=lambda t: (t['object']['position']=='center', now < self.find_chair_until and t['object']['label']=='chair', t['object']['area_ratio']))
+            t = max(candidates, key=lambda t: (
+                HAZARD_PRIORITY.get(t['object']['label'], 1),
+                t['object']['position'] == 'center',
+                now < self.find_chair_until and t['object']['label'] == 'chair',
+                t['object']['area_ratio'],
+            ))
             t.update(spoken=now, spoken_area=t['object']['area_ratio'], position=t['object']['position'])
             self.sequence += 1
             self.last_alert = now

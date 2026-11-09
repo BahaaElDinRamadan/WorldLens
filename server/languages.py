@@ -84,6 +84,29 @@ hair drier|sèche-cheveux|مجفف شعر
 toothbrush|brosse à dents|فرشاة أسنان"""
 
 LABELS = {en: {'en': en, 'fr': fr, 'ar': ar} for en,fr,ar in (row.split('|') for row in ROWS.splitlines())}
+LABELS.update({
+    'door': {'en': 'door', 'fr': 'porte', 'ar': 'باب'},
+    'wall': {'en': 'wall', 'fr': 'mur', 'ar': 'جدار'},
+    'window': {'en': 'window', 'fr': 'fenêtre', 'ar': 'نافذة'},
+    'mirror': {'en': 'mirror', 'fr': 'miroir', 'ar': 'مرآة'},
+    'curtain': {'en': 'curtain', 'fr': 'rideau', 'ar': 'ستارة'},
+    'cabinet': {'en': 'cabinet', 'fr': 'armoire', 'ar': 'خزانة'},
+    'doorway': {'en': 'doorway', 'fr': 'embrasure de porte', 'ar': 'مدخل'},
+    'door frame': {'en': 'door frame', 'fr': 'cadre de porte', 'ar': 'إطار باب'},
+    'door handle': {'en': 'door handle', 'fr': 'poignée de porte', 'ar': 'مقبض باب'},
+    'bookshelf': {'en': 'bookshelf', 'fr': 'bibliothèque', 'ar': 'رف كتب'},
+    'stairs': {'en': 'stairs', 'fr': 'escalier', 'ar': 'درج'},
+    'steps': {'en': 'steps', 'fr': 'marches', 'ar': 'درجات'},
+    'curb': {'en': 'curb', 'fr': 'bordure', 'ar': 'رصيف'},
+    'ramp': {'en': 'ramp', 'fr': 'rampe', 'ar': 'منحدر'},
+    'railing': {'en': 'railing', 'fr': 'rampe', 'ar': 'درابزين'},
+    'barrier': {'en': 'barrier', 'fr': 'barrière', 'ar': 'حاجز'},
+    'traffic cone': {'en': 'traffic cone', 'fr': 'cône de signalisation', 'ar': 'مخروط مروري'},
+    'box': {'en': 'box', 'fr': 'boîte', 'ar': 'صندوق'},
+    'luggage': {'en': 'luggage', 'fr': 'bagage', 'ar': 'أمتعة'},
+    'stroller': {'en': 'stroller', 'fr': 'poussette', 'ar': 'عربة أطفال'},
+    'covered camera lens': {'en': 'covered camera lens', 'fr': 'objectif de caméra obstrué', 'ar': 'عدسة كاميرا محجوبة'},
+})
 PLACES = {'fr': {'left':'à gauche','right':'à droite','ahead':'devant','in view':'en vue'},
           'ar': {'left':'على اليسار','right':'على اليمين','ahead':'أمامك','in view':'في الصورة'}}
 TURNS = {'Turn the camera right.': ('Tournez la caméra à droite.', 'وجّه الكاميرا إلى اليمين.'),
