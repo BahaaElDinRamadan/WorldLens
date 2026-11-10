@@ -22,7 +22,7 @@ ASSISTANCE_MESSAGES = {
     'en': {
         'disconnected': 'Camera disconnected. Obstacle assistance is unavailable.',
         'unavailable': 'Object detector unavailable. Obstacle assistance is unavailable.',
-        'waiting': 'No recent analysis. Obstacle assistance is unavailable while processing.',
+        'waiting': 'Camera analysis is delayed. No current obstacle warning can be confirmed.',
         'blur': 'The camera view is blurred or unusable. Hold the camera steady.',
         'exposure': 'The camera view is too dark or bright to analyze.',
         'error': 'Frame analysis failed. Obstacle assistance is temporarily unavailable.',
@@ -30,7 +30,7 @@ ASSISTANCE_MESSAGES = {
     'fr': {
         'disconnected': 'Caméra déconnectée. L’aide à la détection des obstacles est indisponible.',
         'unavailable': 'Détecteur d’objets indisponible. L’aide aux obstacles est indisponible.',
-        'waiting': 'Aucune analyse récente. L’aide aux obstacles est indisponible pendant le traitement.',
+        'waiting': 'L’analyse de la caméra est retardée. Aucun avertissement actuel ne peut être confirmé.',
         'blur': 'L’image est floue ou inexploitable. Stabilisez la caméra.',
         'exposure': 'L’image est trop sombre ou trop claire pour être analysée.',
         'error': 'Échec de l’analyse de l’image. L’aide aux obstacles est temporairement indisponible.',
@@ -38,7 +38,7 @@ ASSISTANCE_MESSAGES = {
     'ar': {
         'disconnected': 'الكاميرا غير متصلة. مساعدة اكتشاف العوائق غير متاحة.',
         'unavailable': 'كاشف الأجسام غير متاح. مساعدة اكتشاف العوائق غير متاحة.',
-        'waiting': 'لا يوجد تحليل حديث. مساعدة اكتشاف العوائق غير متاحة أثناء المعالجة.',
+        'waiting': 'تحليل الكاميرا متأخر. لا يمكن تأكيد تحذير حالي من العوائق.',
         'blur': 'الصورة ضبابية أو غير صالحة للتحليل. ثبّت الكاميرا.',
         'exposure': 'الصورة شديدة الظلام أو السطوع ولا يمكن تحليلها.',
         'error': 'فشل تحليل الصورة. مساعدة اكتشاف العوائق غير متاحة مؤقتاً.',

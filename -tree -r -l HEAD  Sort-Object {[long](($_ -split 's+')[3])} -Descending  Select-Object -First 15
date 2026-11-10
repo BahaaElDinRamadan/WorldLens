@@ -1,0 +1,33 @@
+[33mbf3e29c[m[33m ([m[1;36mHEAD[m[33m -> [m[1;32msacha[m[33m)[m Enhance WorldLens with hands-free multilingual voice assistance, YOLO-World live object and obstacle detection, Qwen3-VL scene understanding, door-state recognition, OCR, WebRTC multi-device streaming, multimedia database integration, dashboard improvements, AI performance optimization, security fixes, automated tests, and project documentation
+ .env.example                   |    6 [32m+[m
+ README.md                      |   32 [32m+[m[31m-[m
+ client/camera.js               |  137 [32m++[m[31m--[m
+ client/dashboard.html          |    2 [32m+[m[31m-[m
+ client/dashboard.js            |   27 [32m+[m[31m-[m
+ client/handsfree.js            |  695 [32m++++++++++++++++++[m
+ client/index.html              |  616 [32m+++++++++++++++[m[31m-[m
+ client/style.css               | 1590 [32m+++++++++++++++++++++++++++++++++++++++[m[31m-[m
+ docs/ASSISTANCE_STAGES.md      |   12 [32m+[m[31m-[m
+ docs/DETAILED_UNDERSTANDING.md |   10 [32m+[m[31m-[m
+ docs/PRESENTATION_CONTENT.md   |   75 [32m++[m
+ docs/REQUIREMENTS_CHECKLIST.md |   94 [32m+++[m
+ docs/TEST_RESULTS.md           |   84 [32m+++[m
+ requirements.txt               |    1 [32m+[m
+ scripts/setup_ocr.py           |   38 [32m+[m
+ scripts/test_yolo_world.py     |   34 [32m+[m
+ server/analysis.py             |  113 [32m++[m[31m-[m
+ server/assistant.py            |  451 [32m++++++++++[m[31m--[m
+ server/guidance.py             |   57 [32m+[m[31m-[m
+ server/languages.py            |   23 [32m+[m
+ server/main.py                 |  175 [32m++++[m[31m-[m
+ server/obstacles.py            |   25 [32m+[m[31m-[m
+ server/ocr.py                  |   28 [32m+[m[31m-[m
+ server/scene.py                |  128 [32m+++[m[31m-[m
+ server/speech.py               |   64 [32m++[m
+ server/testing.py              |   89 [32m++[m[31m-[m
+ tests/test_live_webrtc.py      |  213 [32m++++++[m
+ tests/test_obstacles.py        |  277 [32m++++++[m[31m-[m
+ tests/test_scene.py            |  162 [32m+++[m[31m-[m
+ tests/test_testing.py          |  114 [32m+++[m
+ weights/clip/ViT-B-32.pt       |  Bin [31m0[m -> [32m353976522[m bytes
+ 31 files changed, 5137 insertions(+), 235 deletions(-)

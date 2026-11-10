@@ -168,6 +168,7 @@ async function poll() {
     }
     $('retentionNote').textContent=`Frames and questions expire after ${data.retention_minutes} minutes. Device: ${device}.`;
     if(!data.ready) status('Models are loading. Your camera can start now; analysis starts when ready.');
+    else if($('cameraStatus').textContent.startsWith('Models are loading.')) status('Camera analysis is ready.');
   } catch(e) { if(active) status(e.message,true); }
 }
 $('startCamera').onclick=()=>startCamera($('cameraSelect').value);
@@ -188,7 +189,10 @@ $('askForm').onsubmit=async event=>{
   finally {$('askButton').disabled=false;window.resumeWorldLensListening?.();}
 };
 $('repeatAnswer').onclick=()=>{if(speechText)speak(speechText,speechLanguage,'response');};
-$('stopSpeech').onclick=()=>window.speechSynthesis?.cancel();
+$('stopSpeech').onclick=()=>{
+  if(window.stopWorldLensSpeech) window.stopWorldLensSpeech();
+  else window.speechSynthesis?.cancel();
+};
 window.addEventListener('authlost',()=>{active=false;clearReconnect();clearInterval(timer);stopLocal();window.stopWorldLensHandsFree?.();window.speechSynthesis?.cancel();});
 window.addEventListener('pagehide',()=>{active=false;clearReconnect();stopLocal();fetch(`/api/devices/${device}/stop`,{method:'POST',keepalive:true}).catch(()=>{});});
 initialize(async()=>{active=true;$('deviceLabel').textContent=device;await poll();clearInterval(timer);timer=setInterval(poll,5000);if(!stream && !busy)void startCamera();void window.startWorldLensHandsFree?.();});

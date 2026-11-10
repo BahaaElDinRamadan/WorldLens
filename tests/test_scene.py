@@ -65,6 +65,7 @@ def test_invalid_local_qwen_response_keeps_timing_and_returns_unknown(tmp_path,m
                 'total_duration': 7_000_000,
                 'prompt_eval_count': 10,
                 'eval_count': 20,
+                'done_reason': 'length',
             }
 
     class Client:
@@ -83,7 +84,7 @@ def test_invalid_local_qwen_response_keeps_timing_and_returns_unknown(tmp_path,m
     assert result['door_state']=='unknown' and result['uncertain']
     assert result['model_timing']['model_load_ms']==1
     assert result['model_timing']['prompt_eval_ms']==2
-    assert 'VisionResponseError' in result['notice']
+    assert 'output-token budget' in result['notice']
 
 
 def test_product_type_does_not_come_from_appearance(tmp_path,monkeypatch):
@@ -135,6 +136,7 @@ def test_local_door_fallback_does_not_override_stronger_wall_conflict(tmp_path,m
 def test_door_question_sends_recent_image_to_configured_vision_model(tmp_path,monkeypatch):
     import base64
     import json
+    import os
     from server.assistant import Assistant
     image_buffer=io.BytesIO()
     Image.new('RGB',(800,400),'white').save(image_buffer,format='JPEG')
@@ -191,6 +193,7 @@ def test_door_question_sends_recent_image_to_configured_vision_model(tmp_path,mo
     assert captured['payload']['model']=='qwen3-vl'
     assert captured['url']=='http://127.0.0.1:11434/api/chat'
     assert captured['payload']['options']['num_predict']==256
+    assert captured['payload']['options']['num_thread']==min(2,os.cpu_count() or 2)
     encoded_image=base64.b64decode(content['images'][0])
     assert Image.open(io.BytesIO(encoded_image)).size==(256,128)
     assert evidence[0]['label']=='wall' and evidence[0]['confidence']==.8

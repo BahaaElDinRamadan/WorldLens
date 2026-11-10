@@ -22,13 +22,14 @@ from PIL import Image, UnidentifiedImageError
 from .config import ROOT, Settings
 from .database import Database
 from .analysis import Analyzer
-from .assistant import Assistant, UNCERTAIN, policy_reply, wants_text
+from .assistant import Assistant, SAFETY_Q, UNCERTAIN, policy_reply, wants_text
 from . import imaging, retrieval, guidance
 from .obstacles import ObstacleTracker, spatialize
 
 log = logging.getLogger('worldlens')
 DEVICE_PATTERN = r'^[A-Za-z0-9_-]{1,64}$'
 MAX_ACTIVE_DEVICES = 6
+LIVE_DETECTION_MAX_AGE_SECONDS = 3
 Image.MAX_IMAGE_PIXELS = 16_000_000
 
 class Offer(BaseModel):
@@ -47,6 +48,14 @@ class Question(BaseModel):
 
 class Login(BaseModel):
     code: str = Field(max_length=256)
+
+@asynccontextmanager
+async def _conditional_lock(lock, enabled):
+    if enabled:
+        async with lock:
+            yield
+    else:
+        yield
 
 class Service:
     def __init__(self, settings):
@@ -79,7 +88,25 @@ class Service:
     def status(self, device):
         return self.devices.setdefault(device, {'state':'idle','received':0,'saved':0,'dropped':0,'last_seen':0,'quality':'waiting','analysis_ms':None})
 
-    def process(self, device, image, ts, source, force=False, pose=None):
+    def current_detection_snapshot(self, device, now=None):
+        now = time.time() if now is None else now
+        st = self.devices.get(device, {})
+        snapshot = st.get('detector_snapshot')
+        detector_status = self.analyzer.status.get('objects', '')
+        if (
+            detector_status.startswith(('unavailable', 'disabled', 'detection error'))
+            or st.get('state') not in ('live', 'connected')
+            or now - st.get('last_seen', 0) > 5
+            or st.get('quality') in ('blur', 'exposure', 'analysis error')
+            or not snapshot
+            or snapshot.get('quality') != 'accepted'
+            or snapshot.get('generation') != self.generation.get(device, 0)
+            or not 0 <= now - snapshot['ts'] <= LIVE_DETECTION_MAX_AGE_SECONDS
+        ):
+            return None
+        return snapshot
+
+    def process(self, device, image, ts, source, force=False, pose=None, generation=None):
         st = self.status(device)
         quality, brightness, sig, reason = imaging.inspect(image)
         st['quality'] = reason
@@ -116,6 +143,15 @@ class Service:
                         tracker.sequence += 1
                         tracker.event = dict(id=tracker.sequence, ts=ts, text=f"{guide['target'].capitalize()} ahead.")
                         st.pop('object_guide', None)
+            st['detector_snapshot'] = {
+                'ts': ts,
+                'objects': [dict(obj) for obj in objects[:8]],
+                'quality': st['quality'],
+                'generation': (
+                    self.generation.get(device, 0)
+                    if generation is None else generation
+                ),
+            }
             st['analyzed_at'] = ts
         frame_id = uuid.uuid4().hex
         path = self.settings.data_dir/'frames'/f'{frame_id}.jpg'
@@ -146,7 +182,9 @@ class Service:
                     if generation == self.generation.get(device,0):
                         async with self.work_lock:
                             start = time.perf_counter()
-                            stored = await asyncio.to_thread(self.process,device,image,ts,'camera',False,pose)
+                            stored = await asyncio.to_thread(
+                                self.process,device,image,ts,'camera',False,pose,generation,
+                            )
                             if stored and (self.analyzer.languages or self.analyzer.encoder) and ts-self.ocr_sampled.get(device,0)>=8 and not self.memory_queue.full():
                                 self.memory_queue.put_nowait((stored,image.copy(),generation))
                                 self.ocr_sampled[device]=ts
@@ -268,6 +306,7 @@ class Service:
     async def stop_peer(self, device):
         self.status(device).pop('object_guide', None)
         self.status(device).pop('heading', None)
+        self.status(device).pop('detector_snapshot', None)
         self.usb_sessions.pop(device, None)
         self.obstacles.pop(device, None)
         self.ocr_sampled.pop(device, None)
@@ -451,7 +490,7 @@ def create_app(settings=None):
             return {'state':'unavailable', 'text':guidance.assistance_text('unavailable',lang)}
         if st.get('quality') in ('blur', 'exposure', 'analysis error'):
             return {'state':'unusable', 'text':guidance.assistance_text('unusable',lang,st['quality'])}
-        if now-st.get('analyzed_at', 0) > 6:
+        if service.current_detection_snapshot(device, now) is None:
             return {'state':'waiting', 'text':guidance.assistance_text('waiting',lang)}
         tracker = service.obstacles.get(device)
         event = tracker.event if tracker else None
@@ -627,24 +666,91 @@ def create_app(settings=None):
             raise HTTPException(422,'Write or speak a question.')
         if data.since is not None and data.until is not None and data.since>data.until:
             raise HTTPException(422,'Start time must precede end time.')
-        if service.ask_lock.locked():
+        live_safety_question = data.mode == 'live' and bool(SAFETY_Q.search(data.question))
+        if live_safety_question:
+            log.info(
+                'Question routing: device=%s question=%r route=safety reason=live safety intent bypasses Gemma',
+                data.device,
+                data.question[:160].replace('\n', ' '),
+            )
+        if not live_safety_question and service.ask_lock.locked():
             raise HTTPException(429,'Another question is processing. Please wait.')
-        async with service.ask_lock:
+        async with _conditional_lock(service.ask_lock, not live_safety_question):
             start = time.perf_counter()
-            target = guidance.target_for(data.question) if not policy_reply(data.question, data.lang) else None
-            if target and wants_text(data.question) and not (target == 'stop sign' and not re.search(r'\b(read|written|text|say)\b', data.question, re.I)):
-                target = None
-            if target:
+            stage_timing = {}
+            if live_safety_question:
+                st = service.devices.get(data.device, {})
+                now = time.time()
+                snapshot = service.current_detection_snapshot(data.device, now)
+                current = snapshot is not None
+                snapshot_age = now - snapshot['ts'] if current else None
+                model_frames = [{
+                    'ts': snapshot['ts'],
+                    'objects': snapshot['objects'],
+                    'ocr': '',
+                    '_current_live_detection': True,
+                }] if current else []
+                answer_generation = service.generation.get(data.device, 0)
+                hits = []
+                answer_started = time.perf_counter()
+                result = await asyncio.to_thread(
+                    service.assistant.answer,
+                    data.question,
+                    model_frames,
+                    data.lang,
+                    data.understanding,
+                )
+                stage_timing['answer_ms'] = round((time.perf_counter()-answer_started)*1000)
+                stage_timing['live_detection_age_ms'] = (
+                    round(snapshot_age*1000) if current else None
+                )
+                stage_timing['live_detection_available'] = current
+            else:
+                target = guidance.target_for(data.question) if not policy_reply(data.question, data.lang) else None
+                if target and wants_text(data.question) and not (target == 'stop sign' and not re.search(r'\b(read|written|text|say)\b', data.question, re.I)):
+                    target = None
+                log.info(
+                    'Question routing: device=%s question=%r route=%s reason=%s',
+                    data.device,
+                    data.question[:160].replace('\n', ' '),
+                    'YOLO' if target else 'assistant',
+                    f'location intent matched {target}' if target else 'no immediate detector-only target',
+                )
+            if not live_safety_question and target:
+                lock_wait_started = time.perf_counter()
                 async with service.work_lock:
+                    stage_timing['work_lock_wait_ms'] = round((time.perf_counter()-lock_wait_started)*1000)
                     answer_generation = service.generation.get(data.device, 0)
-                    result, hits = await asyncio.to_thread(guidance.locate, service, data, target)
+                    answer_started = time.perf_counter()
+                    try:
+                        result, hits = await asyncio.to_thread(guidance.locate, service, data, target)
+                    except Exception:
+                        log.exception(
+                            'Question stage failed: stage=guided_answer device=%s elapsed_ms=%s',
+                            data.device,
+                            round((time.perf_counter()-answer_started)*1000),
+                        )
+                        raise
+                    stage_timing['answer_ms'] = round((time.perf_counter()-answer_started)*1000)
                     if target == 'chair' and data.mode == 'live':
                         tracker = service.obstacles.setdefault(data.device, ObstacleTracker())
                         tracker.find_chair_until = time.time() + 60
-            else:
+            elif not live_safety_question:
                 # Shared lock ensures retention cannot delete evidence during an answer.
+                lock_wait_started = time.perf_counter()
                 async with service.work_lock:
-                    hits = await asyncio.to_thread(retrieval.retrieve,service.db,service.analyzer,data.device,data.question,data.mode,service.settings.keep_minutes,data.since,data.until)
+                    stage_timing['work_lock_wait_ms'] = round((time.perf_counter()-lock_wait_started)*1000)
+                    retrieval_started = time.perf_counter()
+                    try:
+                        hits = await asyncio.to_thread(retrieval.retrieve,service.db,service.analyzer,data.device,data.question,data.mode,service.settings.keep_minutes,data.since,data.until)
+                    except Exception:
+                        log.exception(
+                            'Question stage failed: stage=retrieval device=%s elapsed_ms=%s',
+                            data.device,
+                            round((time.perf_counter()-retrieval_started)*1000),
+                        )
+                        raise
+                    stage_timing['retrieval_ms'] = round((time.perf_counter()-retrieval_started)*1000)
                     if data.mode=='live':
                         st = service.devices.get(data.device,{})
                         if st.get('state') not in ('live','connected') or time.time()-st.get('last_seen',0)>5 or st.get('quality') in ('blur','exposure','analysis error'):
@@ -654,19 +760,59 @@ def create_app(settings=None):
                     # Snapshot at most three images under the retention lock; model calls
                     # can then run without pausing camera analysis or file cleanup.
                     answer_generation = service.generation.get(data.device, 0)
-                    model_frames = [{**f, '_image_bytes':Path(f['path']).read_bytes()} for f in hits]
-                    # Preserve a fresh image for reasoning when quality/dedup gates skipped storage.
-                    if not hits and data.mode == 'live':
-                        preview = service.latest.get(data.device)
-                        if preview and time.time()-preview[1] < 2 and (data.since is None or preview[1] >= data.since) and (data.until is None or preview[1] <= data.until):
-                            model_frames = [dict(_image_bytes=preview[0], ts=preview[1], objects=[], ocr='')]
+                    snapshot_started = time.perf_counter()
+                    try:
+                        model_frames = [{**f, '_image_bytes':Path(f['path']).read_bytes()} for f in hits]
+                        # Preserve a fresh image for reasoning when quality/dedup gates skipped storage.
+                        if not hits and data.mode == 'live':
+                            preview = service.latest.get(data.device)
+                            if preview and time.time()-preview[1] < 2 and (data.since is None or preview[1] >= data.since) and (data.until is None or preview[1] <= data.until):
+                                model_frames = [dict(_image_bytes=preview[0], ts=preview[1], objects=[], ocr='')]
+                    except Exception:
+                        log.exception(
+                            'Question stage failed: stage=image_snapshot device=%s elapsed_ms=%s',
+                            data.device,
+                            round((time.perf_counter()-snapshot_started)*1000),
+                        )
+                        raise
+                    stage_timing['snapshot_ms'] = round((time.perf_counter()-snapshot_started)*1000)
 
-                result = await asyncio.to_thread(service.assistant.answer,data.question,model_frames,data.lang,data.understanding)
+                answer_started = time.perf_counter()
+                try:
+                    result = await asyncio.to_thread(service.assistant.answer,data.question,model_frames,data.lang,data.understanding)
+                except Exception:
+                    log.exception(
+                        'Question stage failed: stage=assistant_answer device=%s elapsed_ms=%s',
+                        data.device,
+                        round((time.perf_counter()-answer_started)*1000),
+                    )
+                    raise
+                stage_timing['answer_ms'] = round((time.perf_counter()-answer_started)*1000)
             async with service.work_lock:
                 if answer_generation != service.generation.get(data.device, 0):
                     raise HTTPException(409,'Camera or history changed while answering. Ask again.')
                 result.update(frame_ids=[f['id'] for f in hits],frames=[public_frame(f) for f in hits],latency_ms=round((time.perf_counter()-start)*1000))
-                await asyncio.to_thread(service.db.log_question,data.device,data.question,data.lang,data.mode,result)
+                persistence_started = time.perf_counter()
+                try:
+                    await asyncio.to_thread(service.db.log_question,data.device,data.question,data.lang,data.mode,result)
+                except Exception:
+                    log.exception(
+                        'Question stage failed: stage=persistence device=%s elapsed_ms=%s',
+                        data.device,
+                        round((time.perf_counter()-persistence_started)*1000),
+                    )
+                    raise
+                stage_timing['persistence_ms'] = round((time.perf_counter()-persistence_started)*1000)
+                stage_timing['total_ms'] = round((time.perf_counter()-start)*1000)
+                result['processing_timing'] = stage_timing
+            log.info(
+                'Question processed: device=%s mode=%s engine=%s processing_timing=%s model_timing=%s',
+                data.device,
+                data.mode,
+                result.get('engine'),
+                stage_timing,
+                result.get('model_timing'),
+            )
             return result
 
     @api.post('/import')

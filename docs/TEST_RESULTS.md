@@ -9,6 +9,8 @@ These are observed results, not target results. The named official course PDF wa
 | Focused vision, safety, isolated-fixture, and dual-stream tests | **42 passed, 3 deselected** | The deselected API tests require the isolated MySQL test database. Covers image payload, detector disagreement, uncertainty, safety wording, queue behavior, fixture guardrails, and the two-device WebRTC test. One upstream Torch deprecation warning. |
 | Full pytest run | **51 passed, 25 errors** | All 25 errors occurred while setting up MySQL fixtures: MySQL error 1044 denies the configured `worldlens` account access to `worldlens_test`. These are setup errors, not assertion failures. No production database was used as a fallback or modified. |
 | Two-device WebRTC/YOLO integration | **1 passed in 16.46s** | Two loopback WebRTC sources with real YOLO-World, obstacle events, and separated frame/question histories in an in-memory database. This is not a physical-phone, network-throughput, or MySQL-isolation test. |
+| Vision, scene and obstacle regressions | **43 passed, 3 deselected** | Includes empty Qwen thinking-only output, timeout, malformed JSON/non-object responses, fast unknown-door fallback, existing scene behavior and obstacle checks. The deselected tests require the isolated MySQL database. |
+| Browser speech-state regressions | **3 passed** | Exercises recognized-question display, processing/answering/speaking transitions, normal speech end, playback error, and interrupted speech recovery with Node's built-in test runner. |
 | Python compilation | Passed | `compileall` completed without syntax errors. |
 | JavaScript syntax | Passed | `node --check` passed for `camera.js`, `dashboard.js`, and `handsfree.js`. |
 | `git diff --check` | Passed | No whitespace errors found at the time checked. |
@@ -19,6 +21,7 @@ Focused checks can be rerun from the project directory:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q tests\test_obstacles.py tests\test_scene.py tests\test_testing.py tests\test_live_webrtc.py -k "not test_assistance_auth_and_staleness and not test_detector_failure_is_not_empty_safe_view and not test_assistance_authentication"
+node --test tests\handsfree_voice.test.js
 ```
 
 The MySQL integration tests require a pre-provisioned, dedicated `worldlens_test` database and an account granted only the required test-schema permissions. Current credentials lack access. The fixture refuses to fall back to the application database; do not broaden production permissions as a workaround.
@@ -51,9 +54,9 @@ The configured local model is `qwen3-vl:2b`, running on CPU. One successful open
 | Image preprocessing | 16 ms |
 | Application queue wait | 0 ms |
 
-This is one sample, not a latency distribution. Prompt/image evaluation dominated the runtime; the prior 45-second timeout was too short. The app now uses the native local Ollama chat path, resizes/compresses images, keeps the model resident, and reports phase timings. Inference runs separately from camera detection.
+This is one sample, not a latency distribution. Prompt/image evaluation dominated the runtime. In a separate reproduction using the configured production helper, the installed `qwen3-vl:2b` returned no final answer after 47.1 seconds: all 220 generated tokens were consumed and `done_reason` was `length`. Ollama's response had empty final content; a text-only probe also confirmed that `think:false` still produced a thinking channel. The request timed out at 12 seconds in an earlier bounded probe. Requests are now capped at a 15-second read timeout, and the backend logs image preprocessing, request, parse, model and route-stage timings. Failed detailed questions return uncertain local detector/OCR evidence instead of waiting for the local detail model. Inference remains separate from camera detection.
 
-The closed-door sample did **not** yield a valid final assessment: generation exhausted a 512-token budget without final content, and a 1024-token attempt also exhausted its budget. The application preserves `unknown` rather than inferring a door state from internal reasoning text. Thus open-door behavior has one successful sample; closed-door VLM assessment remains a known failure.
+The closed-door sample did **not** yield a valid final assessment: generation exhausted 512- and 1024-token budgets without final content. The new 220-token reproduction confirms the same failure mode on the current configured model. The application preserves `unknown` rather than inferring a door state from internal reasoning text. Thus open-door behavior has one successful sample; closed-door VLM assessment remains a known failure.
 
 ## Tesseract OCR spot checks
 

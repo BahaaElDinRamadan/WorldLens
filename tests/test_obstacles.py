@@ -11,6 +11,7 @@ from server.main import MAX_ACTIVE_DEVICES, Service
 from PIL import Image
 import io
 from types import SimpleNamespace
+import pytest
 
 
 def obj(x=40, label='chair'):
@@ -180,62 +181,184 @@ def test_grounded_safety_observation(tmp_path):
         assert 'cannot fully answer' not in text
 
 
-def test_safety_question_uses_image_for_visible_obstruction(tmp_path,monkeypatch):
-    import json
-    import io
-    from PIL import Image
-
-    image=io.BytesIO()
-    Image.new('RGB',(20,20),'white').save(image,format='JPEG')
-    captured={}
-    class Response:
-        def raise_for_status(self): pass
-        def json(self):
-            return {
-                'message': {'content': json.dumps({
-                    'answer':'A wall fills much of the center of the camera view.',
-                    'uncertain':True,
-                })},
-                'load_duration': 1_000_000,
-                'prompt_eval_duration': 2_000_000,
-                'eval_duration': 3_000_000,
-                'total_duration': 7_000_000,
-                'prompt_eval_count': 42,
-                'eval_count': 18,
-                'done_reason': 'stop',
-            }
-    class Client:
-        def __init__(self,timeout): pass
-        def __enter__(self): return self
-        def __exit__(self,*args): pass
-        def post(self,url,headers,json):
-            captured.update(url=url,payload=json)
-            return Response()
-    monkeypatch.setattr('server.assistant.httpx.Client',Client)
+def test_safety_question_uses_image_for_visible_obstruction(tmp_path,monkeypatch,caplog):
+    caplog.set_level('INFO')
+    monkeypatch.setattr(
+        'server.assistant._request_vision',
+        lambda *args,**kwargs: pytest.fail('Safety answers must not wait for Gemma'),
+    )
     assistant=Assistant(Settings(
         data_dir=tmp_path,
         vlm_base='http://127.0.0.1:11434/v1',
-        vlm_model='qwen3-vl',
+        vlm_model='gemma3:4b',
     ))
     result=assistant.answer('Can I walk forward?',[
         dict(
-            _image_bytes=image.getvalue(),
-            ts=123,
+            ts=time.time(),
+            _current_live_detection=True,
+            objects=[obj(0,'wall'),obj(40,'stairs')],
             ocr='',
-            objects=[dict(label='wall',confidence=.7,box=[0,0,20,20],position='center')],
         ),
     ],'en')
-    assert captured['url']=='http://127.0.0.1:11434/api/chat'
-    assert captured['payload']['think'] is False
-    assert captured['payload']['keep_alive']=='10m'
-    assert len(captured['payload']['messages'][1]['images'])==1
-    assert 'A wall fills much of the center' in result['text']
+    assert 'wall left' in result['text']
+    assert 'stairs center' in result['text']
     assert 'cannot judge whether a route is safe' in result['text']
-    assert result['uncertain'] and result['engine']=='vision model + local safety policy'
-    assert result['model_timing']['model_load_ms']==1
-    assert result['model_timing']['prompt_eval_ms']==2
-    assert result['model_timing']['inference_ms']==3
-    assert result['model_timing']['app_queue_wait_ms']==0
+    assert result['uncertain'] and result['engine']=='YOLO-World live detection'
+    assert result['model_timing'] is None
+    assert 'route=safety' in caplog.text
+
+
+def test_ordinary_overview_question_uses_gemma_when_configured(tmp_path,monkeypatch,caplog):
+    caplog.set_level('INFO')
+    calls=[]
+
+    def vision(settings,question,frames,system):
+        calls.append((question,system))
+        return {'answer':'A couch is directly ahead.', 'uncertain':False}
+
+    monkeypatch.setattr('server.assistant._request_vision',vision)
+    assistant=Assistant(Settings(
+        data_dir=tmp_path,
+        vlm_base='http://127.0.0.1:11434/v1',
+        vlm_model='gemma3:4b',
+    ))
+    question='What is in front of me?'
+    answer=assistant.answer(question,[
+        dict(objects=[obj(40,'couch'),obj(0,'lamp')],ocr=''),
+    ],'en')
+
+    assert calls and calls[0][0]==question
+    assert 'actual question directly' in calls[0][1]
+    assert answer['engine']=='vision model'
+    assert answer['text']=='A couch is directly ahead.'
+    assert 'route=Gemma' in caplog.text
+
+
+def test_gemma_timeout_routes_to_logged_local_fallback(tmp_path,monkeypatch,caplog):
+    import httpx
+    caplog.set_level('INFO')
+    monkeypatch.setattr(
+        'server.assistant._request_vision',
+        lambda *args,**kwargs: (_ for _ in ()).throw(httpx.ReadTimeout('test timeout')),
+    )
+    assistant=Assistant(Settings(
+        data_dir=tmp_path,
+        vlm_base='http://127.0.0.1:11434/v1',
+        vlm_model='gemma3:4b',
+    ))
+    answer=assistant.answer('Describe the room.',[
+        dict(objects=[obj(40,'couch'),obj(0,'lamp')],ocr=''),
+    ],'en')
+
+    assert answer['engine']=='local evidence'
+    assert 'couch' in answer['text'] and 'lamp' in answer['text']
+    assert 'route=Gemma' in caplog.text
+    assert 'route=fallback' in caplog.text
+    assert 'ReadTimeout' in caplog.text
+
+
+def test_safety_detection_description_remains_multilingual_without_gemma(tmp_path,monkeypatch):
+    monkeypatch.setattr(
+        'server.assistant._request_vision',
+        lambda *args,**kwargs: pytest.fail('Safety answers must not wait for Gemma'),
+    )
+    assistant=Assistant(Settings(
+        data_dir=tmp_path,
+        vlm_base='http://127.0.0.1:11434/v1',
+        vlm_model='gemma3:4b',
+    ))
+    cases=(
+        ('fr','Puis-je marcher ?','mur','à gauche'),
+        ('ar','أتحرك؟','جدار','اليسار'),
+    )
+    for lang,question,label,position in cases:
+        result=assistant.answer(question,[
+            dict(
+                ts=time.time(),
+                _current_live_detection=True,
+                objects=[obj(0,'wall')],
+                ocr='',
+            ),
+        ],lang)
+        assert label in result['text'] and position in result['text']
+        assert result['uncertain'] and result['model_timing'] is None
+
+
+def test_safety_question_with_stale_or_missing_detection_is_explicit(tmp_path,monkeypatch):
+    monkeypatch.setattr(
+        'server.assistant._request_vision',
+        lambda *args,**kwargs: pytest.fail('A stale safety answer must not start Gemma'),
+    )
+    assistant=Assistant(Settings(
+        data_dir=tmp_path,
+        vlm_base='http://127.0.0.1:11434/v1',
+        vlm_model='gemma3:4b',
+    ))
+
+    result=assistant.answer('Can I walk?',[],'en')
+
+    assert "can't assess the current surroundings" in result['text']
+    assert 'cannot judge whether a route is safe' in result['text']
+    assert result['uncertain'] and result['model_timing'] is None
+
+
+def test_live_safety_question_uses_only_fresh_detector_snapshot(tmp_path,monkeypatch):
+    from fastapi.testclient import TestClient
+    from server.config import Settings
+    from server.main import create_app
+
+    class TestDatabase:
+        def __init__(self, settings): pass
+        def purge(self, *args): pass
+        def log_question(self, *args): pass
+
+    class BusyAskLock:
+        def locked(self): return True
+        async def __aenter__(self): pytest.fail('Live safety questions must bypass the Gemma lock')
+        async def __aexit__(self, *args): pass
+
+    monkeypatch.setattr('server.main.Database',TestDatabase)
+    monkeypatch.setattr(Analyzer,'warmup',lambda self:setattr(self,'status',{'objects':'YOLO-World ready'}))
+    monkeypatch.setattr('server.assistant._request_vision',lambda *args,**kwargs:pytest.fail('Live safety should bypass Gemma'))
+    settings=Settings(
+        data_dir=tmp_path,token='test-secret',vision=False,semantic=False,
+        vlm_base='http://127.0.0.1:11434/v1',vlm_model='gemma3:4b',
+    )
+    app=create_app(settings)
+    with TestClient(app) as client:
+        assert client.post('/api/login',json={'code':'test-secret'}).status_code==200
+        for _ in range(100):
+            if app.state.service.ready: break
+            time.sleep(.01)
+        service=app.state.service
+        now=time.time()
+        service.status('test').update(
+            state='live',last_seen=now,quality='accepted',analyzed_at=now,
+            detector_snapshot={
+                'ts':now-.5,
+                'quality':'accepted',
+                'generation':service.generation.get('test',0),
+                'objects':[obj(0,'wall'),obj(40,'stairs')],
+            },
+        )
+        service.ask_lock=BusyAskLock()
+        response=client.post('/api/ask',json={
+            'device':'test','question':'Can I walk?','lang':'en','mode':'live',
+        })
+        assert response.status_code==200,response.text
+        answer=response.json()
+        assert 'wall left' in answer['text'] and 'stairs center' in answer['text']
+        assert 'cannot judge whether a route is safe' in answer['text']
+        assert answer['processing_timing']['live_detection_available'] is True
+        assert answer['processing_timing']['live_detection_age_ms'] < 3000
+
+        service.status('test')['detector_snapshot']['ts']=now-4
+        stale=client.post('/api/ask',json={
+            'device':'test','question':'Can I walk?','lang':'en','mode':'live',
+        })
+        assert stale.status_code==200,stale.text
+        assert "can't assess the current surroundings" in stale.json()['text']
+        assert 'wall' not in stale.json()['text']
 
 
 def test_assistance_auth_and_staleness(client,app):
@@ -244,9 +367,76 @@ def test_assistance_auth_and_staleness(client,app):
     service.status('test').update(state='live',last_seen=time.time(),quality='blur')
     assert client.get('/api/devices/test/assistance').json()['state']=='unusable'
     service.status('test').update(quality='accepted',analyzed_at=0)
-    assert client.get('/api/devices/test/assistance').json()['state']=='waiting'
+    waiting=client.get('/api/devices/test/assistance').json()
+    assert waiting['state']=='waiting'
+    assert 'analysis is delayed' in waiting['text']
     service.status('test')['analyzed_at']=time.time()
     assert client.get('/api/devices/test/assistance').json()['state']=='active'
+
+
+def test_live_assistance_remains_available_during_gemma_request(tmp_path,monkeypatch):
+    from fastapi.testclient import TestClient
+    from server.analysis import Analyzer
+    from server.config import Settings
+    from server.main import create_app
+    from server.obstacles import ObstacleTracker
+
+    class TestDatabase:
+        def __init__(self, settings): pass
+        def purge(self, *args): pass
+        def log_question(self, *args): pass
+
+    monkeypatch.setattr('server.main.Database',TestDatabase)
+    monkeypatch.setattr(Analyzer,'warmup',lambda self:setattr(self,'status',{'objects':'YOLO-World ready'}))
+    monkeypatch.setattr('server.main.retrieval.retrieve',lambda *args,**kwargs: [])
+    settings=Settings(data_dir=tmp_path,token='test-secret',vision=False,semantic=False,vlm_base='',vlm_model='')
+    app=create_app(settings)
+    with TestClient(app) as client:
+        assert client.post('/api/login',json={'code':'test-secret'}).status_code==200
+        for _ in range(100):
+            if app.state.service.ready: break
+            time.sleep(.01)
+        _assert_gemma_does_not_block_assistance(client,app,monkeypatch)
+
+
+def _assert_gemma_does_not_block_assistance(client,app,monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    service=app.state.service
+    now=time.time()
+    service.status('test').update(
+        state='live',last_seen=now,quality='accepted',analyzed_at=now,
+    )
+    tracker=ObstacleTracker()
+    tracker.update([obj(0,'stairs')],now-1)
+    event=tracker.update([obj(0,'stairs')],now)
+    assert event and event['text']=='Stairs left.'
+    service.obstacles['test']=tracker
+    service.latest['test']=(b'current camera frame',now)
+    entered=threading.Event()
+    release=threading.Event()
+
+    def blocked_gemma(*args):
+        entered.set()
+        assert release.wait(5)
+        return {'text':'A room is visible.','engine':'vision model','uncertain':False,'notice':''}
+
+    monkeypatch.setattr(service.assistant,'answer',blocked_gemma)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        question=pool.submit(client.post,'/api/ask',json={
+            'device':'test','question':'Describe the room.','lang':'en','mode':'live',
+        })
+        try:
+            assert entered.wait(2), 'Gemma request should be processing'
+            assistance_started=time.perf_counter()
+            assistance=client.get('/api/devices/test/assistance').json()
+            assistance_ms=(time.perf_counter()-assistance_started)*1000
+            assert assistance['state']=='active'
+            assert assistance['event']['text']=='Stairs left.'
+            assert assistance_ms<1000
+        finally:
+            release.set()
+        assert question.result(timeout=5).status_code==200
 
 
 def test_detector_failure_is_not_empty_safe_view(client,app):
@@ -296,6 +486,8 @@ def test_door_state_is_cautious_and_localized(tmp_path,monkeypatch):
 def test_assistance_statuses_are_localized():
     assert 'Caméra déconnectée' in assistance_text('disconnected','fr')
     assert 'غير متاحة' in assistance_text('unavailable','ar')
+    assert 'analysis is delayed' in assistance_text('waiting','en')
+    assert 'تحليل الكاميرا متأخر' in assistance_text('waiting','ar')
 
 
 def test_missing_detection_does_not_claim_object_absent(tmp_path):

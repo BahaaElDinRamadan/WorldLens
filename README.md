@@ -110,7 +110,7 @@ VLM_API_KEY=
 ALLOW_REMOTE_AI=false
 ```
 
-Gemma 3 **4B** accepts images; its smaller 1B/270M variants are text-only. The model download is several GB, and additional RAM is needed for inference. CPU generation can be slow; use a capable GPU or a hosted endpoint if necessary. This integration uses the OpenAI-compatible chat-completions format, not an OpenAI-specific dependency. Local Ollama generation has not been executed in the supplied test environment.
+Gemma 3 **4B** accepts images; its smaller 1B/270M variants are text-only. The model download is several GB, and additional RAM is needed for inference. CPU generation can be slow; use a capable GPU or a hosted endpoint if necessary. This integration uses Ollama's native chat endpoint for local inference and the OpenAI-compatible chat-completions format for hosted endpoints; it does not add an OpenAI-specific dependency.
 
 ### Hosted option: your image-capable endpoint
 
@@ -125,14 +125,14 @@ ALLOW_REMOTE_AI=true
 
 Select the model from the provider's current supported list. Your original hard-coded Gemma endpoint was replaced with configuration because hosted availability varies. Remote mode sends the question and up to three selected frames to that provider. Tokens stay on the server. Accounts may have quotas or costs. No credential is included, and no hosted generation has been claimed as tested.
 
-The app requests a structured JSON answer with an uncertainty flag. Door and obstacle questions include the actual recent image plus detector labels, confidence values and boxes as fallible hints. Unsupported, malformed or failed model responses fall back visibly to local evidence. The configured local Qwen3-VL-compatible endpoint answered its model-list request during project verification, but an image question timed out; end-to-end VLM recognition therefore remains unverified here. The uncertainty flag is a model assessment, not a probability of correctness. The prompt and conservative multilingual safety filter reduce risk but do not make a generative model reliable for navigation.
+The app requests a structured JSON answer with an uncertainty flag. Door and obstacle questions include the actual recent image plus detector labels, confidence values and boxes as fallible hints. Unsupported, malformed or failed model responses fall back visibly to local evidence. In the verified local configuration, Ollama 0.40.15 listed `qwen3-vl:2b` and accepted image requests, but its 220-token response took 47.1 seconds, exhausted the budget (`done_reason=length`) and returned empty final content. A text probe also showed that `think:false` did not prevent thinking output. Vision calls now have a 15-second read timeout and report the model/response reason and phase timings; fallback object observations remain uncertain and do not establish route safety. End-to-end detailed VLM recognition is still unverified.
 
 ## Camera, speech and memory
 
 - **Live view:** only a recent, clear frame from the currently active selected device. A stopped camera, stale frame, or latest blurry/exposed frame produces uncertainty.
 - **Recent frames:** up to three latest retained frames from that device.
 - **Search memory:** multilingual text embeddings over OCR and object labels plus keyword overlap. Time bounds are available on the dashboard. Empty or weak search results produce uncertainty.
-- **Speech:** English, French or Arabic recognition and output when the browser/OS supports them. Voice input may use the browser vendor's online service. The transcript is editable before submission. Typed input always works. Install system voices for the languages you need.
+- **Speech:** English, French or Arabic recognition and output when the browser/OS supports them. Voice input may use the browser vendor's online service. The recognized question is shown before processing; speech failure or interruption returns the voice card to Ready while leaving the text answer visible. The transcript is editable before submission. Typed input always works. Install system voices for the languages you need.
 - **Privacy:** a shared demo access code protects the API, previews and stored images. Device histories are queried separately, but everyone with that code can inspect every device; there is no per-user tenant isolation or administrator role. Cookies expire after 12 hours and are invalidated on restart/logout.
 - **Retention:** frames and question history expire after 10 minutes by default. The cleanup task runs every 30 seconds, with physical deletion delayed while an answer is using evidence. `MAX_FRAMES` caps stored frames. Downloaded source datasets and exported JSON files are outside automatic retention.
 - **Delete history:** stops the selected stream, deletes its retained images/questions and invalidates queued frames. The user must restart that camera to record again.

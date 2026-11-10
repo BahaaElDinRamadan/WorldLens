@@ -24,6 +24,11 @@
   let chunks = [];
 
   let state = 'idle';
+  let speechGeneration = 0;
+  let activeSpeechDone = null;
+  let resolveActiveSpeech = null;
+  let activeSpeechFinish = null;
+  let activeSpeechKind = null;
   let startedAt = 0;
   let voiceStartedAt = 0;
   let lastVoiceAt = 0;
@@ -159,6 +164,7 @@
 
   async function disable() {
     enabled = false;
+    speechGeneration++;
     window.worldLensListening = false;
     button.setAttribute('aria-pressed', 'false');
     state = 'stopped';
@@ -207,7 +213,7 @@
 
   async function startListening() {
     if (!enabled || !microphone || !analyser ||
-        ['understanding', 'thinking', 'speaking'].includes(state)) return;
+        ['processing', 'answering', 'speaking'].includes(state)) return;
 
     if (recorder && recorder.state !== 'inactive') {
       return;
@@ -265,7 +271,7 @@
           return;
         }
 
-        state = 'understanding';
+        state = 'processing';
         window.worldLensListening = false;
         await processRecording(blob);
       };
@@ -336,7 +342,7 @@
 
     if (finishedSpeaking || reachedLimit) {
       updateVisualState(false);
-      state = 'understanding';
+      state = 'processing';
       window.worldLensListening = false;
 
       if (currentRecorder.state === 'recording') {
@@ -354,13 +360,13 @@
   async function processRecording(blob) {
     if (!enabled) return;
 
-    state = 'understanding';
+    state = 'processing';
     window.worldLensListening = false;
     updateVisualState(false);
 
     show(
-      'Recognizing your question...',
-      'Understanding...'
+      'Processing speech and recognizing your question...',
+      'Processing...'
     );
 
     try {
@@ -411,6 +417,10 @@
 
       get('question').value = question;
       get('language').value = lang;
+      const displayedQuestion = question.length > 240
+        ? question.slice(0, 237) + '...'
+        : question;
+      show(`You asked: “${displayedQuestion}”`, 'Processing...');
 
       await askQuestion(question, lang);
 
@@ -435,10 +445,13 @@
   async function askQuestion(question, lang) {
     if (!enabled) return;
 
-    state = 'thinking';
+    state = 'answering';
     window.worldLensListening = false;
 
-    show('Looking at the camera...', 'Thinking...');
+    const displayedQuestion = question.length > 240
+      ? question.slice(0, 237) + '...'
+      : question;
+    show(`You asked: “${displayedQuestion}” Checking the current camera view...`, 'Answering...');
 
     get('answerText').textContent =
       'Analyzing the available visual evidence...';
@@ -477,9 +490,18 @@
       const answerLanguage =
         result.speech_lang || lang;
 
+      show('Answer ready. Starting speech playback...', 'Answering...');
+      if (state === 'speaking' && activeSpeechKind === 'alert' && activeSpeechDone) {
+        await activeSpeechDone;
+      }
+      if (pendingAlerts.length) {
+        state = 'ready';
+        await drainAlerts(false);
+      }
       await speakAnswer(
         result.spoken_text || result.text,
-        answerLanguage
+        answerLanguage,
+        'response'
       );
 
     } catch (error) {
@@ -505,84 +527,98 @@
 
   async function resumeListening() {
     if (!enabled) return;
-    state = 'idle';
+    if (state === 'speaking' && activeSpeechKind === 'alert') return;
+    state = 'ready';
+    show('Ready. Listening for your next question.', 'Ready');
     await drainAlerts();
     if (enabled) await startListening();
   }
 
-  function speakAnswer(text, lang) {
+  function speakAnswer(text, lang, kind = 'alert') {
     return new Promise(resolve => {
       if (!enabled || !text) {
+        if (enabled) {
+          state = 'ready';
+          show('The text answer is ready.', 'Ready');
+        }
         resolve();
         return;
       }
 
       if (!('speechSynthesis' in window)) {
-        show('Speech output is unavailable.');
+        state = 'ready';
+        show('The text answer is ready; speech output is unavailable.', 'Ready');
         resolve();
         return;
       }
 
+      const generation = ++speechGeneration;
       state = 'speaking';
       window.worldLensListening = false;
 
       show('Speaking the answer...', 'Answering...');
 
-      if (recorder && recorder.state !== 'inactive') {
-        recorder.onstop = null;
-        recorder.stop();
-        recorder = null;
-        chunks = [];
-      }
-      if (animationId !== null) {
-        cancelAnimationFrame(animationId);
-        animationId = null;
-      }
-
-      speechSynthesis.cancel();
-
-      const utterance = new SpeechSynthesisUtterance(
-        text
-      );
-
-      utterance.lang = languages[lang] || 'en-US';
-      utterance.rate = 0.95;
-
-      const voices = speechSynthesis.getVoices();
-
-      const voice = voices.find(v =>
-        v.lang.toLowerCase().startsWith(
-          lang.toLowerCase()
-        )
-      );
-
-      if (voice) {
-        utterance.voice = voice;
-      }
-
-      // Prevent hanging if speech playback fails.
       let completed = false;
 
-      const timeout = setTimeout(() => {
-        speechSynthesis.cancel();
-        finish();
-      }, 60000);
-
-      function finish() {
+      function finish(message = 'Answer ready. Listening for your next question.') {
         if (completed) return;
         completed = true;
         clearTimeout(timeout);
-        if (enabled) state = 'idle';
+        if (activeSpeechFinish === finish) {
+          resolveActiveSpeech?.();
+          resolveActiveSpeech = null;
+          activeSpeechDone = null;
+          activeSpeechFinish = null;
+          activeSpeechKind = null;
+        }
+        if (enabled && generation === speechGeneration) {
+          state = 'ready';
+          show(message, 'Ready');
+        }
         resolve();
       }
 
-      utterance.onend = finish;
-      utterance.onerror = () => {
-        show('Speech playback failed. Check the device volume and available language voices.');
-        finish();
-      };
+      activeSpeechDone = new Promise(done => { resolveActiveSpeech = done; });
+      activeSpeechFinish = finish;
+      activeSpeechKind = kind;
+      const timeout = setTimeout(() => {
+        finish('Speech playback timed out. The text answer is ready.');
+        speechSynthesis.cancel();
+      }, 60000);
 
-      speechSynthesis.speak(utterance);
+      try {
+        if (recorder && recorder.state !== 'inactive') {
+          recorder.onstop = null;
+          recorder.stop();
+          recorder = null;
+          chunks = [];
+        }
+        if (animationId !== null) {
+          cancelAnimationFrame(animationId);
+          animationId = null;
+        }
+
+        speechSynthesis.cancel();
+        const utterance = new SpeechSynthesisUtterance(text);
+        utterance.lang = languages[lang] || 'en-US';
+        utterance.rate = 0.95;
+
+        const voice = speechSynthesis.getVoices().find(v =>
+          v.lang.toLowerCase().startsWith(lang.toLowerCase())
+        );
+        if (voice) utterance.voice = voice;
+
+        utterance.onend = () => finish();
+        utterance.onerror = event => {
+          const reason = event && (event.error === 'interrupted' || event.error === 'canceled')
+            ? 'Speech was interrupted.'
+            : 'Speech playback failed.';
+          finish(`${reason} The text answer is ready.`);
+        };
+        speechSynthesis.speak(utterance);
+      } catch {
+        finish('Speech playback failed. The text answer is ready.');
+      }
     });
   }
 
@@ -591,6 +627,7 @@
     if (kind === 'alert' && !get('obstacleAlerts').checked) return;
     if (!enabled) {
       if ('speechSynthesis' in window && 'SpeechSynthesisUtterance' in window) {
+        if (kind === 'alert') window.speechSynthesis.cancel();
         const utterance = new SpeechSynthesisUtterance(text);
         utterance.lang = languages[lang] || 'en-US';
         window.speechSynthesis.speak(utterance);
@@ -608,7 +645,14 @@
       const discard = pendingAlerts.findIndex(item => item.kind === 'alert');
       pendingAlerts.splice(discard >= 0 ? discard : 0, 1);
     }
-    if (state === 'listening') {
+    if (kind === 'alert' && state === 'speaking' && activeSpeechKind === 'response') {
+      activeSpeechFinish?.('Answer paused for an obstacle warning.');
+      window.speechSynthesis.cancel();
+      void drainAlerts();
+    } else if (kind === 'alert' && state === 'answering') {
+      state = 'ready';
+      void drainAlerts(false);
+    } else if (state === 'listening') {
       if (animationId !== null) {
         cancelAnimationFrame(animationId);
         animationId = null;
@@ -619,22 +663,22 @@
         recorder = null;
         chunks = [];
       }
-      state = 'idle';
+      state = 'ready';
       window.worldLensListening = false;
       void drainAlerts();
-    } else if (state === 'idle') {
+    } else if (state === 'idle' || state === 'ready') {
       void drainAlerts();
     }
   }
 
-  async function drainAlerts() {
+  async function drainAlerts(resumeAfter = true) {
     if (!enabled || !pendingAlerts.length ||
-        ['understanding', 'thinking', 'speaking', 'listening'].includes(state)) return;
+        ['processing', 'answering', 'speaking', 'listening'].includes(state)) return;
     const next = pendingAlerts.shift();
-    await speakAnswer(next.text, next.lang);
+    await speakAnswer(next.text, next.lang, next.kind);
     if (enabled) {
-      await drainAlerts();
-      if (!pendingAlerts.length) await startListening();
+      await drainAlerts(resumeAfter);
+      if (resumeAfter && !pendingAlerts.length) await startListening();
     }
   }
 
@@ -654,8 +698,16 @@
       recorder = null;
       chunks = [];
     }
-    state = 'thinking';
+    state = 'answering';
     window.worldLensListening = false;
+  };
+  window.stopWorldLensSpeech = () => {
+    speechGeneration++;
+    window.speechSynthesis?.cancel();
+    if (enabled) {
+      state = 'ready';
+      show('Speech stopped. The text answer is ready.', 'Ready');
+    }
   };
   window.resumeWorldLensListening = () => {
     if (!enabled) return;
