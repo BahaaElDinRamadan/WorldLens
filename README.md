@@ -246,3 +246,13 @@ Create your team's remote repository and push it yourself. `.env`, access codes,
 - Gemma 3 vision: https://ollama.com/library/gemma3
 - Ollama compatible API: https://docs.ollama.com/api/openai-compatibility
 - Hugging Face inference: https://huggingface.co/docs/huggingface_hub/guides/inference
+
+## OCR and multilingual reading
+
+OCR reuses the installed Tesseract English/French/Arabic packs, OpenCV preprocessing and system orientation data. Camera OCR stays in the separate background lane; text questions use literal transcription and the existing speech system. See [OCR configuration, measured tests and limitations](docs/OCR.md), including the distinction between generated fixtures and retained camera photographs and the missing local Arabic speech voice.
+
+## Automatic face filtering
+
+Newly retained images are face-filtered before JPEG storage and MySQL path insertion. A separate CPU worker applies strong pixelation and Gaussian blur to detected faces; YOLO obstacle observations continue independently. Server previews, timeline/evidence images and AI image requests use filtered pixels. The local camera preview and incoming upload remain unblurred, and historical files are filtered on read without rewriting their originals.
+
+Run `python scripts/setup_privacy.py` for the official 230 KB YuNet model, then restart WorldLens. Missing/failed face filtering blocks image storage and sharing. See [face privacy setup, measured performance and limitations](docs/PRIVACY.md). Detection can miss faces. The live Gemma CPU check hit its existing timeout; image-payload privacy and fallback tests passed.

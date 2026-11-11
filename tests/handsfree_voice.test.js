@@ -6,7 +6,7 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-async function runVoiceAnswer(speechEvent, queueAlert = false, alertDuringProcessing = false) {
+async function runVoiceAnswer(speechEvent, queueAlert = false, alertDuringProcessing = false, resultOverride = {}) {
   const states = [];
   const frames = [];
   const utterances = [];
@@ -125,6 +125,7 @@ async function runVoiceAnswer(speechEvent, queueAlert = false, alertDuringProces
         engine: 'local evidence',
         latency_ms: 20,
         frames: [],
+        ...resultOverride,
       };
     },
     evidenceLinks() {},
@@ -178,7 +179,7 @@ async function runVoiceAnswer(speechEvent, queueAlert = false, alertDuringProces
   }
   await new Promise(resolve => setTimeout(resolve, 0));
   void window.stopWorldLensHandsFree();
-  return { states, utterances, cancelCount };
+  return { states, utterances, cancelCount, answerDirection: element('answerText').dir };
 }
 
 test('speech end transitions from answering to ready', async () => {
@@ -228,3 +229,23 @@ test('obstacle warning speaks while Gemma question processing is pending', async
   assert.equal(utterances[0].text, 'Stairs left.');
   assert.equal(utterances[1].text, 'A chair is visible.');
 });
+
+for (const [language, text, direction, voice] of [
+  ['fr', 'Bonjour les étudiants', 'auto', 'fr-FR'],
+  ['ar', 'يرجى قراءة هذا النص', 'rtl', 'ar-LB'],
+]) {
+  test(`OCR reads ${language} transcription using its returned speech language`, async () => {
+    const { utterances, answerDirection } = await runVoiceAnswer(
+      utterance => utterance.onend(), false, false, {
+        text: 'It reads: ' + text,
+        spoken_text: text,
+        speech_lang: language,
+        text_direction: direction,
+        engine: 'local OCR',
+      },
+    );
+    assert.equal(utterances[0].text, text);
+    assert.equal(utterances[0].lang, voice);
+    assert.equal(answerDirection, direction);
+  });
+}

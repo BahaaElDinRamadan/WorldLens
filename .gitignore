@@ -43,3 +43,5 @@ keystore.properties
 # Local secrets
 .env.*
 !.env.example
+# Face detector downloads and provenance
+models/privacy/

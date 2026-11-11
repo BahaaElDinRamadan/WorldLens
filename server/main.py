@@ -17,11 +17,14 @@ from fastapi import FastAPI, APIRouter, Depends, HTTPException, Request, Respons
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from PIL import Image, UnidentifiedImageError
+from starlette.datastructures import UploadFile as StarletteUploadFile
+from starlette.formparsers import MultiPartParser, MultiPartException
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from .config import ROOT, Settings
 from .database import Database
 from .analysis import Analyzer
+from .privacy import get_privacy, PrivacyError, ProtectedImage
 from .assistant import Assistant, SAFETY_Q, UNCERTAIN, policy_reply, wants_text
 from . import imaging, retrieval, guidance
 from .obstacles import ObstacleTracker, spatialize
@@ -31,6 +34,39 @@ DEVICE_PATTERN = r'^[A-Za-z0-9_-]{1,64}$'
 MAX_ACTIVE_DEVICES = 6
 LIVE_DETECTION_MAX_AGE_SECONDS = 3
 Image.MAX_IMAGE_PIXELS = 16_000_000
+
+class MemoryImageParser(MultiPartParser):
+    # The bounded request is smaller than the spool threshold: no raw image spills to disk.
+    spool_max_size = 9 * 1024 * 1024 + 1
+    max_file_size = spool_max_size  # Compatibility with the older parser attribute.
+
+
+async def read_image_upload(request):
+    async def bounded_stream():
+        count = 0
+        async for chunk in request.stream():
+            count += len(chunk)
+            if count > 9 * 1024 * 1024:
+                raise MultiPartException('Image upload exceeds 9 MB including multipart headers.')
+            yield chunk
+    try:
+        form = await MemoryImageParser(
+            request.headers, bounded_stream(), max_files=1, max_fields=0,
+            max_part_size=8*1024*1024,
+        ).parse()
+    except MultiPartException as exc:
+        raise HTTPException(413, 'Upload one image of at most 8 MB.') from exc
+    try:
+        file = form.get('file')
+        if not isinstance(file, StarletteUploadFile):
+            raise HTTPException(422, 'An image file is required.')
+        raw = await file.read(8*1024*1024+1)
+        if len(raw) > 8*1024*1024:
+            raise HTTPException(413, 'Maximum image size: 8 MB.')
+        return raw
+    finally:
+        await form.close()
+
 
 class Offer(BaseModel):
     device: str = Field(pattern=DEVICE_PATTERN)
@@ -64,7 +100,12 @@ class Service:
         self.db = Database(settings)
         self.analyzer = Analyzer(settings)
         self.assistant = Assistant(settings)
-        self.latest = {}
+        self.latest = {}  # Raw camera bytes remain local and in memory only.
+        self.shared_latest = {}
+        self.privacy = get_privacy(str(settings.face_model))
+        self.privacy_queue = asyncio.Queue(maxsize=MAX_ACTIVE_DEVICES)
+        self.privacy_queued = set()
+        self.privacy_pending = {}
         self.obstacles = {}
         self.devices = {}
         self.peers = {}
@@ -155,19 +196,74 @@ class Service:
             st['analyzed_at'] = ts
         frame_id = uuid.uuid4().hex
         path = self.settings.data_dir/'frames'/f'{frame_id}.jpg'
-        processed.save(path,'JPEG',quality=85)
         f = {'id':frame_id,'device':device,'ts':ts,'path':str(path),'ocr':ocr,'objects':objects,
              'quality':round(quality,2),'brightness':round(brightness,2),'enhanced':enhanced,
-             'text':text,'embedding':embedding,'source':source}
+             'text':text,'embedding':embedding,'source':source,'_image':processed}
+        self.previous[device] = sig
+        self.saved_at[device] = ts
+        return f
+
+    def queue_privacy(self, frame, generation):
+        device = frame['device']
+        if device not in self.privacy_queued and self.privacy_queue.full():
+            self.status(device)['privacy_dropped'] = self.status(device).get('privacy_dropped', 0) + 1
+            return
+        self.privacy_pending[device] = (frame, generation)
+        if device not in self.privacy_queued:
+            self.privacy_queued.add(device)
+            self.privacy_queue.put_nowait(device)
+
+    def store_protected(self, frame, protected, generation):
+        if not isinstance(protected, ProtectedImage):
+            raise PrivacyError('Unverified image cannot be stored')
+        device = frame['device']
+        if generation != self.generation.get(device, 0):
+            return None
+        record = {key: value for key, value in frame.items() if not key.startswith('_')}
+        path = Path(record['path'])
+        path.write_bytes(protected.jpeg)
         try:
-            self.db.insert_frame(f)
+            self.db.insert_frame(record)
         except Exception:
             path.unlink(missing_ok=True)
             raise
-        self.previous[device] = sig
-        self.saved_at[device] = ts
+        self.shared_latest[device] = (protected.jpeg, frame['ts'])
+        st = self.status(device)
+        st.update(privacy='ready', privacy_ms=protected.elapsed_ms, faces_blurred=len(protected.boxes))
+        st.pop('privacy_error', None)
         st['saved'] += 1
-        return f
+        return record
+
+    async def privacy_worker(self):
+        try:
+            await asyncio.to_thread(self.privacy.warmup)
+        except PrivacyError:
+            log.warning('Face privacy unavailable; image storage and sharing are blocked.')
+        while True:
+            device = await self.privacy_queue.get()
+            self.privacy_queued.discard(device)
+            job = self.privacy_pending.pop(device, None)
+            try:
+                if job is None:
+                    continue
+                frame, generation = job
+                if generation != self.generation.get(device, 0):
+                    continue
+                # Face inference never holds work_lock or the YOLO detector lock.
+                protected = await asyncio.to_thread(self.privacy.protect, frame['_image'])
+                async with self.work_lock:
+                    stored = await asyncio.to_thread(self.store_protected, frame, protected, generation)
+                if (stored and (self.analyzer.languages or self.analyzer.encoder)
+                        and frame['ts']-self.ocr_sampled.get(device, 0) >= 8
+                        and not self.memory_queue.full()):
+                    self.memory_queue.put_nowait((stored, frame['_image'], generation))
+                    self.ocr_sampled[device] = frame['ts']
+            except Exception:
+                self.shared_latest.pop(device, None)
+                self.status(device).update(privacy='blocked', privacy_error='Image filtering/storage failed.')
+                log.warning('Privacy image release blocked for device %s.', device)
+            finally:
+                self.privacy_queue.task_done()
 
     async def worker(self):
         await asyncio.to_thread(self.analyzer.warmup)
@@ -182,12 +278,11 @@ class Service:
                     if generation == self.generation.get(device,0):
                         async with self.work_lock:
                             start = time.perf_counter()
-                            stored = await asyncio.to_thread(
+                            frame = await asyncio.to_thread(
                                 self.process,device,image,ts,'camera',False,pose,generation,
                             )
-                            if stored and (self.analyzer.languages or self.analyzer.encoder) and ts-self.ocr_sampled.get(device,0)>=8 and not self.memory_queue.full():
-                                self.memory_queue.put_nowait((stored,image.copy(),generation))
-                                self.ocr_sampled[device]=ts
+                            if frame:
+                                self.queue_privacy(frame, generation)
                             self.status(device)['analysis_ms'] = round((time.perf_counter()-start)*1000)
             except Exception:
                 log.exception('Frame analysis failed')
@@ -213,6 +308,7 @@ class Service:
             frame,image,generation = await self.memory_queue.get()
             try:
                 ocr = await asyncio.to_thread(read_label,image,self.analyzer.languages)
+                self.analyzer.status['ocr'] = ocr['status']
                 labels = ' '.join(o['label'] for o in frame['objects'])
                 text = ' '.join(part for part in (ocr['text'],labels) if part)
                 if not text:
@@ -234,6 +330,9 @@ class Service:
             for device, value in list(self.latest.items()):
                 if now-value[1]>15:
                     self.latest.pop(device,None)
+            for device, value in list(self.shared_latest.items()):
+                if now-value[1]>15:
+                    self.shared_latest.pop(device, None)
             for key, expires in list(self.sessions.items()):
                 if expires<now:
                     self.sessions.pop(key,None)
@@ -304,6 +403,8 @@ class Service:
                 self.latest.pop(device,None)
 
     async def stop_peer(self, device):
+        self.shared_latest.pop(device, None)
+        self.privacy_pending.pop(device, None)
         self.status(device).pop('object_guide', None)
         self.status(device).pop('heading', None)
         self.status(device).pop('detector_snapshot', None)
@@ -323,7 +424,7 @@ class Service:
 
 
 def public_frame(f):
-    return {k:v for k,v in f.items() if k not in ('path','embedding','text')} | {'image_url':f"/api/frames/{f['id']}/image"}
+    return {k:v for k,v in f.items() if k not in ('path','embedding','text') and not k.startswith('_')} | {'image_url':f"/api/frames/{f['id']}/image"}
 
 
 def create_app(settings=None):
@@ -336,6 +437,7 @@ def create_app(settings=None):
         worker = asyncio.create_task(service.worker())
         retention = asyncio.create_task(service.retain())
         memory = asyncio.create_task(service.memory_worker())
+        privacy = asyncio.create_task(service.privacy_worker())
         yield
         await asyncio.gather(*(service.stop_peer(d) for d in list(service.peers)))
         for task in list(service.receive_tasks):
@@ -344,7 +446,8 @@ def create_app(settings=None):
         worker.cancel()
         retention.cancel()
         memory.cancel()
-        await asyncio.gather(worker,retention,memory,return_exceptions=True)
+        privacy.cancel()
+        await asyncio.gather(worker,retention,memory,privacy,return_exceptions=True)
 
     app = FastAPI(title='World Lens',version='2.0.0',lifespan=lifespan)
     app.state.service = service
@@ -468,7 +571,7 @@ def create_app(settings=None):
             and now-st.get('last_seen', 0) <= 5
             for st in service.devices.values()
         )
-        return {'ready':service.ready,'analysis':dict(service.analyzer.status),'answer_mode':service.assistant.configuration(), 'detailed_vision':bool(service.settings.detail_model),
+        return {'ready':service.ready,'analysis':dict(service.analyzer.status, privacy=service.privacy.status),'answer_mode':service.assistant.configuration(), 'detailed_vision':bool(service.settings.detail_model),
                 'retention_minutes':service.settings.keep_minutes,
                 'queue_size':service.queue.qsize(),
                 'processing': {
@@ -554,7 +657,7 @@ def create_app(settings=None):
             with Image.open(io.BytesIO(raw)) as original:
                 if original.format != 'JPEG' or original.width*original.height > 960*720:
                     raise ValueError('Invalid camera frame.')
-                image = original.convert('RGB')
+                image = ImageOps.exif_transpose(original).convert('RGB')
             if rotation:
                 image = image.rotate(-rotation, expand=True)
                 preview = io.BytesIO()
@@ -625,13 +728,16 @@ def create_app(settings=None):
 
     @api.get('/devices/{device}/preview')
     async def preview(device: str, request: Request):
+        pair = service.shared_latest.get(device)
+        if not pair or time.time()-pair[1] > 5:
+            raise HTTPException(503, 'No current face-filtered image is available.')
         async def stream():
             last = 0
             while not await request.is_disconnected():
                 # Stop when auth expires or the stream disappears.
                 if service.sessions.get(request.cookies.get('worldlens',''),0)<time.time():
                     return
-                pair = service.latest.get(device)
+                pair = service.shared_latest.get(device)
                 if not pair or time.time()-pair[1]>5:
                     return
                 if pair[1]!=last:
@@ -654,7 +760,11 @@ def create_app(settings=None):
         f = await asyncio.to_thread(service.db.frame,frame_id)
         if not f or f['ts']<time.time()-service.settings.keep_minutes*60:
             raise HTTPException(404,'Frame expired or deleted.')
-        return FileResponse(f['path'],media_type='image/jpeg')
+        try:
+            protected = await asyncio.to_thread(service.privacy.protect_bytes, Path(f['path']).read_bytes())
+        except (PrivacyError, OSError) as exc:
+            raise HTTPException(503, 'Face privacy unavailable; image sharing is blocked.') from exc
+        return Response(protected.jpeg, media_type='image/jpeg')
 
     @api.get('/questions')
     async def questions(device: str = Query(pattern=DEVICE_PATTERN)):
@@ -666,7 +776,7 @@ def create_app(settings=None):
             raise HTTPException(422,'Write or speak a question.')
         if data.since is not None and data.until is not None and data.since>data.until:
             raise HTTPException(422,'Start time must precede end time.')
-        live_safety_question = data.mode == 'live' and bool(SAFETY_Q.search(data.question))
+        live_safety_question = data.mode == 'live' and bool(SAFETY_Q.search(data.question)) and not wants_text(data.question)
         if live_safety_question:
             log.info(
                 'Question routing: device=%s question=%r route=safety reason=live safety intent bypasses Gemma',
@@ -707,7 +817,7 @@ def create_app(settings=None):
                 stage_timing['live_detection_available'] = current
             else:
                 target = guidance.target_for(data.question) if not policy_reply(data.question, data.lang) else None
-                if target and wants_text(data.question) and not (target == 'stop sign' and not re.search(r'\b(read|written|text|say)\b', data.question, re.I)):
+                if target and wants_text(data.question):
                     target = None
                 log.info(
                     'Question routing: device=%s question=%r route=%s reason=%s',
@@ -764,10 +874,11 @@ def create_app(settings=None):
                     try:
                         model_frames = [{**f, '_image_bytes':Path(f['path']).read_bytes()} for f in hits]
                         # Preserve a fresh image for reasoning when quality/dedup gates skipped storage.
-                        if not hits and data.mode == 'live':
+                        if data.mode == 'live' and (not hits or wants_text(data.question)):
                             preview = service.latest.get(data.device)
-                            if preview and time.time()-preview[1] < 2 and (data.since is None or preview[1] >= data.since) and (data.until is None or preview[1] <= data.until):
+                            if preview and time.time()-preview[1] < 2 and (not hits or preview[1] > hits[0]['ts'] + .5) and (data.since is None or preview[1] >= data.since) and (data.until is None or preview[1] <= data.until):
                                 model_frames = [dict(_image_bytes=preview[0], ts=preview[1], objects=[], ocr='')]
+                                hits = []
                     except Exception:
                         log.exception(
                             'Question stage failed: stage=image_snapshot device=%s elapsed_ms=%s',
@@ -816,22 +927,29 @@ def create_app(settings=None):
             return result
 
     @api.post('/import')
-    async def import_image(device: str=Query(default='dataset',pattern=DEVICE_PATTERN), file: UploadFile=File(...)):
+    async def import_image(request: Request, device: str=Query(default='dataset',pattern=DEVICE_PATTERN)):
         if not service.ready:
             raise HTTPException(503,'Models are still loading.')
-        raw = await file.read(8*1024*1024+1)
-        if len(raw)>8*1024*1024:
-            raise HTTPException(413,'Maximum image size: 8 MB.')
+        raw = await read_image_upload(request)
         try:
             with Image.open(io.BytesIO(raw)) as original:
                 if original.width*original.height>16_000_000 or min(original.size)<8:
                     raise ValueError('Image dimensions invalid')
-                image = original.convert('RGB')
+                image = ImageOps.exif_transpose(original).convert('RGB')
                 image.thumbnail((960,720))
         except (UnidentifiedImageError,ValueError,OSError,Image.DecompressionBombError) as e:
             raise HTTPException(400,'Upload a valid JPEG, PNG or WebP image up to 16 megapixels.') from e
         async with service.work_lock:
-            result = await asyncio.to_thread(service.process,device,image,time.time(),'dataset',True)
+            generation = service.generation.get(device, 0)
+        frame = await asyncio.to_thread(service.process,device,image,time.time(),'dataset',True)
+        try:
+            protected = await asyncio.to_thread(service.privacy.protect, frame['_image'])
+        except PrivacyError as exc:
+            raise HTTPException(503, 'Face privacy unavailable; image was not saved.') from exc
+        async with service.work_lock:
+            result = await asyncio.to_thread(service.store_protected, frame, protected, generation)
+        if result is None:
+            raise HTTPException(409, 'History changed while importing. Try again.')
         return public_frame(result)
 
     @api.delete('/devices/{device}/history')

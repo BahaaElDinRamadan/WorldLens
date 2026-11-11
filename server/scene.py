@@ -10,6 +10,7 @@ from pathlib import Path
 from PIL import Image
 from .config import ROOT
 from .ocr import read_label
+from .privacy import protect_bytes
 from .obstacles import object_summary
 from .languages import LABELS, PLACES
 
@@ -79,7 +80,8 @@ _worker = VisionWorker()
 atexit.register(_worker.close)
 
 
-def local_model(image_bytes, prompt, model_dir=None, timeout=45):
+def local_model(image_bytes, prompt, model_dir=None, timeout=45, face_model=None):
+    image_bytes = protect_bytes(image_bytes, face_model)
     request = {'model': str(model_dir or ROOT/'models/smolvlm-500m'),
                'image': base64.b64encode(image_bytes).decode('ascii'), 'prompt': prompt}
     start = time.perf_counter()
@@ -136,7 +138,7 @@ class SceneUnderstanding:
         raw=''
         if self.settings.detail_model:
             try:
-                generated=local_model(image_bytes,prompt,Path(self.settings.detail_model))
+                generated=local_model(image_bytes,prompt,Path(self.settings.detail_model),face_model=self.settings.face_model)
                 raw=generated['text'].strip()
                 result['detail_latency_ms']=generated['total_ms']
                 result['engine']='detailed local vision + OCR'

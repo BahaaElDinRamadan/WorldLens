@@ -1,16 +1,20 @@
 """Explicit model download. Run after installing requirements-vision.txt."""
 from pathlib import Path
-import shutil
+import sys
 ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT))
+from server.config import YOLO_WORLD_WEIGHTS
 
 def main():
-    from ultralytics import YOLO
+    from scripts.setup_privacy import ensure_model
+    ensure_model()
+    from ultralytics import YOLOWorld
     from sentence_transformers import SentenceTransformer
     models=ROOT/'models';models.mkdir(exist_ok=True)
-    weights=models/'yolov8n.pt'
-    if not weights.exists():
-        model=YOLO('yolov8n.pt')
-        shutil.copy2(model.ckpt_path,weights)
+    weights=YOLO_WORLD_WEIGHTS
+    if not weights.is_file():
+        model=YOLOWorld(str(weights))
+        del model
     print('Object detector:',weights)
     target=models/'semantic'
     if not target.exists():

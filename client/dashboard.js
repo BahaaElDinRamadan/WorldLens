@@ -22,7 +22,7 @@ function showFrames(frames){
     const image=node('img');image.src=f.image_url;image.loading='lazy';image.alt=f.ocr?`Frame text: ${f.ocr}`:`Captured ${localTime(f.ts)}`;link.append(image);
     const caption=node('div',undefined,'caption');caption.append(node('time',localTime(f.ts)),node('p',f.source==='dataset'?'Imported image':'Camera frame'));
     const labels=node('div');for(const o of f.objects.slice(0,6))labels.append(node('span',`${o.label} ${Math.round(o.confidence*100)}%`,'tag'));caption.append(labels);
-    caption.append(node('p',f.ocr||'No text detected.'));
+    const text=node('p',f.ocr||'No text detected.');text.dir='auto';caption.append(text);
     caption.append(node('p',`Sharpness ${f.quality.toFixed(0)}${f.enhanced?' · brightness enhanced':''}${f.score!=null?` · search ${f.score.toFixed(2)}`:''}`,'small'));
     card.append(link,caption);$('gallery').append(card);
   }
@@ -80,7 +80,7 @@ async function refresh(){
     $('lastFrameTime').textContent=st.last_seen && st.received ? localTime(st.last_seen) : 'Waiting for video';
     $('savedCount').textContent=d.frames||0;$('analysisTime').textContent=st.analysis_ms==null?'—':(st.analysis_ms/1000).toFixed(1)+'s';$('qualityState').textContent=st.quality||'—';
     showLiveDetections(st,live,status.analysis.objects);
-    $('liveChip').textContent=live?'Live · '+device():'No active stream';
+    $('liveChip').textContent=st.privacy==='blocked'?'Image privacy blocked':live?'Filtered preview · '+device():'No active stream';
     if(live){if(previewDevice!==device()){previewDevice=device();$('liveImage').src=`/api/devices/${device()}/preview?t=${Date.now()}`;}$('liveImage').hidden=false;$('liveEmpty').hidden=true;}
     else {previewDevice='';$('liveImage').removeAttribute('src');$('liveImage').hidden=true;$('liveEmpty').hidden=false;}
     $('dashboardStatus').textContent=`${status.ready?'Ready':'Loading models'} · Search: ${status.analysis.search} · ${status.answer_mode} · ${status.processing.active_devices}/${status.processing.device_limit} active · detection queue ${status.processing.queue_size}/${status.processing.queue_capacity}`;
@@ -93,7 +93,7 @@ $('filterForm').onsubmit=e=>{e.preventDefault();frameSignature='';refresh();};
 $('deviceSelect').onchange=()=>{manualSelection=true;frameSignature='';historySignature='';refresh();};
 $('dashboardAsk').onsubmit=async e=>{
   e.preventDefault();$('dashAskButton').disabled=true;$('dashAnswer').textContent='Reviewing the selected evidence…';
-  try{const result=await post('/ask',{...filters(),question:$('dashQuestion').value,lang:$('dashLang').value,mode:$('dashMode').value});$('dashAnswer').textContent=result.text;$('dashAnswer').dir=$('dashLang').value==='ar'?'rtl':'auto';$('dashNotice').textContent=result.notice;evidenceLinks(result.frames,$('dashEvidence'));await refresh();}
+  try{const result=await post('/ask',{...filters(),question:$('dashQuestion').value,lang:$('dashLang').value,mode:$('dashMode').value});$('dashAnswer').textContent=result.text;$('dashAnswer').dir=result.text_direction||($('dashLang').value==='ar'?'rtl':'auto');$('dashNotice').textContent=result.notice;evidenceLinks(result.frames,$('dashEvidence'));await refresh();}
   catch(error){$('dashAnswer').textContent=error.message;}finally{$('dashAskButton').disabled=false;}
 };
 $('importForm').onsubmit=async e=>{

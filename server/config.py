@@ -6,6 +6,8 @@ import secrets
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parents[1]
+YOLO_WORLD_WEIGHTS = ROOT / 'models/yolov8s-worldv2.pt'
+DEFAULT_FACE_MODEL = ROOT / 'models/privacy/face_detection_yunet_2026may.onnx'
 load_dotenv(ROOT / '.env')
 
 @dataclass
@@ -21,6 +23,7 @@ class Settings:
     max_frames: int = field(default_factory=lambda: max(10, int(os.getenv('MAX_FRAMES', '1500'))))
     vision: bool = field(default_factory=lambda: os.getenv('ENABLE_VISION', 'true').lower() == 'true')
     semantic: bool = field(default_factory=lambda: os.getenv('ENABLE_SEMANTIC', 'true').lower() == 'true')
+    face_model: Path = field(default_factory=lambda: Path(os.getenv('FACE_DETECTOR_MODEL') or DEFAULT_FACE_MODEL))
     ice_servers: list = field(default_factory=lambda: json.loads(os.getenv('ICE_SERVERS', '[]')))
     vlm_base: str = field(default_factory=lambda: os.getenv('VLM_BASE_URL', '').rstrip('/'))
     vlm_model: str = field(default_factory=lambda: os.getenv('VLM_MODEL', ''))

@@ -182,7 +182,7 @@ def test_two_webrtc_devices_reach_yolo_obstacles_and_separate_histories(
                     assistance = (await client.get(
                         f'/api/devices/{device}/assistance',
                     )).json()
-                    assert assistance['state'] == 'active'
+                    assert assistance['state'] == 'active', {'device_status': status, 'assistance': assistance}
                     assert assistance['event']['text']
 
                 for device in samples:

@@ -163,7 +163,7 @@ async function poll() {
   try {
     const data=await api('/status');
     $('health').replaceChildren();
-    for(const [label,value] of Object.entries({OCR:data.analysis.ocr,Objects:data.analysis.objects,Search:data.analysis.search,Answers:data.answer_mode})) {
+    for(const [label,value] of Object.entries({OCR:data.analysis.ocr,Objects:data.analysis.objects,Privacy:data.analysis.privacy,Search:data.analysis.search,Answers:data.answer_mode})) {
       const row=node('div');row.append(node('strong',label),node('span',value));$('health').append(row);
     }
     $('retentionNote').textContent=`Frames and questions expire after ${data.retention_minutes} minutes. Device: ${device}.`;
@@ -181,7 +181,7 @@ $('askForm').onsubmit=async event=>{
   $('askButton').disabled=true;$('answerText').textContent='Looking at the available evidence…';$('answerNotice').textContent='';
   try {
     const result=await post('/ask',{device,question:$('question').value.trim(),lang:$('language').value,mode:$('questionMode').value,understanding:$('understanding').value});
-    speechText=result.spoken_text||result.text;speechLanguage=result.speech_lang||$('language').value;$('answerText').textContent=result.text;$('answerText').dir=$('language').value==='ar'?'rtl':'auto';
+    speechText=result.spoken_text||result.text;speechLanguage=result.speech_lang||$('language').value;$('answerText').textContent=result.text;$('answerText').dir=result.text_direction||($('language').value==='ar'?'rtl':'auto');
     $('answerMeta').textContent=`${result.engine} · ${(result.latency_ms/1000).toFixed(1)}s · ${result.uncertain?'Uncertain / limited evidence':'Model assessment, not verified'}`;
     $('answerNotice').textContent=result.notice;evidenceLinks(result.frames,$('evidenceLinks'));
     if($('speakAnswers').checked)speak(speechText,speechLanguage,'response');

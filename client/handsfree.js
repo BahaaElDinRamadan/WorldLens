@@ -472,7 +472,7 @@
 
       get('answerText').textContent = result.text;
       get('answerText').dir =
-        lang === 'ar' ? 'rtl' : 'auto';
+        result.text_direction || (lang === 'ar' ? 'rtl' : 'auto');
 
       get('answerMeta').textContent =
         `${result.engine} · ${
@@ -584,7 +584,7 @@
       const timeout = setTimeout(() => {
         finish('Speech playback timed out. The text answer is ready.');
         speechSynthesis.cancel();
-      }, 60000);
+      }, Math.min(180000, Math.max(60000, text.length * 85)));
 
       try {
         if (recorder && recorder.state !== 'inactive') {

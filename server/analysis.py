@@ -1,6 +1,6 @@
 import threading
-import pytesseract
-from .config import ROOT
+from .ocr import read_label
+from .config import ROOT, YOLO_WORLD_WEIGHTS
 from .compute import inference_device
 from .languages import LABELS
 
@@ -94,13 +94,17 @@ class Analyzer:
             self.status['compute'] = self.device or 'PyTorch unavailable'
         if self.settings.vision:
             try:
-                from ultralytics import YOLOWorld
-                weights = ROOT/'models/yolov8s-worldv2.pt'
-                if not weights.exists():
-                    raise FileNotFoundError('models/yolov8s-worldv2.pt is missing')
-                self.model = YOLOWorld(str(weights))
-                self.model.set_classes(list(WORLD_CLASSES))
-                self.status['objects'] = f'YOLO-World ready ({len(WORLD_CLASSES)} classes)'
+                with self.detector_lock:
+                    if self.model is None:
+                        from ultralytics import YOLOWorld
+                        if not YOLO_WORLD_WEIGHTS.is_file():
+                            raise FileNotFoundError(f'{YOLO_WORLD_WEIGHTS} is missing')
+                        model = YOLOWorld(str(YOLO_WORLD_WEIGHTS))
+                        model.to(self.device or 'cpu')
+                        # Encode prompts once; every camera shares this detector.
+                        model.set_classes(list(WORLD_CLASSES))
+                        self.model = model
+                    self.status['objects'] = f'YOLO-World ready ({len(WORLD_CLASSES)} classes)'
             except Exception as e:
                 self.status['objects'] = f'unavailable: {type(e).__name__}: {str(e)[:160]}'
         else:
@@ -129,13 +133,15 @@ class Analyzer:
         objects = []
         if self.languages and not fast:
             try:
-                text = ' '.join(pytesseract.image_to_string(image,lang=self.languages,timeout=12).split())[:3000]
+                result = read_label(image, self.languages)
+                text = result['text']
+                self.status['ocr'] = result['status']
             except Exception as e:
                 self.status['ocr'] = f'OCR error: {type(e).__name__}'
         if self.model:
             try:
                 with self.detector_lock:
-                    result = self.model(image,verbose=False,conf=0.10,imgsz=640,device=self.device)[0]
+                    result = self.model(image,verbose=False,conf=0.10,imgsz=640,device=self.device,save=False)[0]
                 candidates = []
                 for box in result.boxes:
                     prompt_label = self.model.names[int(box.cls.item())]

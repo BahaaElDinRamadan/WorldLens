@@ -11,7 +11,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 import httpx
 from PIL import Image
-from .ocr import read_label
+from .ocr import read_label, requested_language, text_language
+from .privacy import protect_bytes
 from .obstacles import describe, object_summary
 from .scene import SceneUnderstanding, DETAIL_Q, MEDICINE
 
@@ -48,8 +49,8 @@ OVERVIEW_Q = re.compile(
     re.I)
 
 READ_TEXT_Q = re.compile(
-    r'\b(read|written|sign|signs|transcribe|text|texte|panneau|écrit|lire)\b'
-    r'|مكتوب|اللافتة|اللافتات|اقرأ|النص', re.I)
+    r'\b(read|written|transcribe|text|texte|écrit|lire)\b'
+    r'|مكتوب|اقرأ|النص', re.I)
 DOOR_TEXT_Q = re.compile(r"\b(?:door\s+(?:say|says|label|notice)|what(?:'s| is)\s+(?:that\s+)?on\s+(?:the|this|that)\s+door)\b", re.I)
 DOOR_Q = re.compile(r'\bdoor\b|\bporte\b|باب|بواب', re.I)
 POSITION_Q = {
@@ -59,7 +60,13 @@ POSITION_Q = {
 }
 
 def wants_text(question):
-    return bool(READ_TEXT_Q.search(question) or DOOR_TEXT_Q.search(question) or re.search(r'\b(lis|inscription|affiche|ecrit|لافتة|لافتات|يافطة|يافطه|اقرا|قرا|مكتوب)\b', normalize(question)))
+    explicit = (
+        READ_TEXT_Q.search(question) or DOOR_TEXT_Q.search(question)
+        or re.search(r'\b(lis|inscription|affiche|ecrit|اقرا|قرا|مكتوب)\b', normalize(question))
+    )
+    sign_words = re.search(r'\b(sign|signs|panneau)\b|لافتة|لافتات|يافطة', question, re.I)
+    reading = re.search(r'\b(say|says|words|dit|dire|indique)\b|تقول|يقول', question, re.I)
+    return bool(explicit or (sign_words and reading))
 
 READ_PREFIX = {'en': 'It reads', 'fr': 'Le texte semble indiquer',
                'ar': 'يبدو أن النص يقول'}
@@ -123,6 +130,7 @@ def _request_vision(settings, question, frames, system, max_tokens=220):
         if raw_image is None and frame.get('path') and Path(frame['path']).is_file():
             raw_image = Path(frame['path']).read_bytes()
         if raw_image:
+            raw_image = protect_bytes(raw_image, settings.face_model)
             with Image.open(io.BytesIO(raw_image)) as source:
                 image = source.convert('RGB')
                 original_width, original_height = image.size
@@ -321,18 +329,29 @@ def _request_vision(settings, question, frames, system, max_tokens=220):
     return parsed
 
 
-def read_evidence(frames, lang):
-    # Prefer the highest-ranked frame with stored OCR. Run OCR on demand only
-    # when the background worker has not yet produced text for these frames.
-    text = next((f['ocr'] for f in frames if f.get('ocr', '').strip()), '')
-    if not text and frames[0].get('_image_bytes'):
-        with Image.open(io.BytesIO(frames[0]['_image_bytes'])) as image:
-            text = read_label(image)['text']
+def read_evidence(frames, lang, question=''):
+    # Read the selected image; text from an older image may describe a different sign.
+    frame = frames[0]
+    text = frame.get('ocr', '').strip()
+    hint = requested_language(question)
+    status = 'Stored OCR'
+    if not text and frame.get('_image_bytes'):
+        with Image.open(io.BytesIO(frame['_image_bytes'])) as image:
+            result = read_label(image, language_hint=hint)
+        text, status = result['text'], result['status']
     answer = {'en':'I can’t read it. Hold the camera steady and point it at the words.', 'fr':'Texte illisible. Cadrez les mots.', 'ar':'النص غير واضح. وجّه الكاميرا نحو الكلمات.'}[lang]
-    if text and not UNSAFE_OUTPUT.search(text):
-        answer = f'{READ_PREFIX[lang]} “{text[:450]}”.'
-    return {'text': answer, 'speech_lang': lang, 'engine': 'local OCR',
-            'uncertain': True, 'notice': 'Transcription from captured evidence.'}
+    speech_lang = lang
+    if text:
+        text = text[:3000]
+        answer = f'{READ_PREFIX[lang]}:\n{text}'
+        speech_lang = hint or text_language(text, lang)
+    return {
+        'text': answer, 'spoken_text': text or answer, 'speech_lang': speech_lang,
+        'text_direction': 'rtl' if text_language(text, lang) == 'ar' else 'auto',
+        'visible_text': text, 'ocr_status': status, 'engine': 'local OCR',
+        'uncertain': True,
+        'notice': 'Literal OCR transcription; may contain errors or omit unclear words. No translation.',
+    }
 
 
 def policy_reply(question, lang):
@@ -517,7 +536,7 @@ class Assistant:
         if IDENTITY_Q.search(question):
             _log_question_route(question, 'policy', 'identity questions are not answered')
             return {'text':IDENTITY_REPLY[lang],'engine':'policy','uncertain':True,'notice':''}
-        if SAFETY_Q.search(question):
+        if SAFETY_Q.search(question) and not wants_text(question):
             _log_question_route(
                 question, 'safety', 'safety intent uses current detector evidence without Gemma'
             )
@@ -561,7 +580,7 @@ class Assistant:
             return SceneUnderstanding(s).answer(question, frames, lang)
         if wants_text(question):
             _log_question_route(question, 'OCR', 'question requests visible text')
-            return read_evidence(frames, lang)
+            return read_evidence(frames, lang, question)
         door_question = bool(DOOR_Q.search(question))
         vision_available = self._vision_available()
         if door_question and vision_available:
