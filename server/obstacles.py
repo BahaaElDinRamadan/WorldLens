@@ -9,6 +9,16 @@ HAZARD_PRIORITY = {
     'traffic cone': 3,
 }
 
+# A warning is "urgent" (may interrupt the user's answer) only when something that can
+# hurt the user is large and central, or any hazard is closing in fast. Furniture and
+# doors that are merely visible are "info": spoken only when nothing else is going on.
+URGENT_LABELS = {'stairs', 'steps', 'curb', 'barrier', 'person', 'car', 'truck', 'bus',
+                 'motorcycle', 'bicycle', 'stroller', 'traffic cone'}
+URGENT_AREA = .10
+APPROACH_AREA = .15
+INFO_COOLDOWN_SECONDS = 30  # The same stationary chair/door/table is not repeated.
+
+
 def describe(objects):
     if not objects:
         return "No obstacle is currently detected in the camera view; the view may still be incomplete and path safety is unconfirmed."
@@ -59,6 +69,21 @@ class ObstacleTracker:
         self.event = None
         self.last_alert = -100
         self.find_chair_until = 0
+        self.info_spoken = {}
+
+    def visible_info(self, now):
+        """Best ordinary (non-urgent) object that is in view *right now*, for the after-answer cue.
+
+        Built only from tracks seen within the last 1.5 s, so it is never a replay of a stale event.
+        """
+        live = [t for t in self.tracks if now-t['seen'] < 1.5 and t['hits'] >= 2 and not t.get('urgent')
+                and t['object']['label'] in HAZARD_PRIORITY]
+        if not live:
+            return None
+        t = max(live, key=lambda t: (HAZARD_PRIORITY.get(t['object']['label'], 1), t['object']['position'] == 'center', t['object']['area_ratio']))
+        obj = t['object']
+        position = 'ahead' if obj['position'] == 'center' else obj['position']
+        return dict(ts=t['seen'], text=f"{obj['label'].capitalize()} {position}.", kind='visible', urgent=False, label=obj['label'])
 
     def update(self, objects, now):
         self.tracks = [t for t in self.tracks if now-t['seen'] < 4]
@@ -81,10 +106,15 @@ class ObstacleTracker:
             central = center and (area >= .10 or expanding)
             side_hazard = relevant and not center and area >= .08
             changed = moved or area >= 1.5 * t['spoken_area']
-            if (finding or central or side_hazard) and t['hits'] >= 2 and (t['spoken'] < 0 or changed and now-t['spoken'] >= 5):
+            t['urgent'] = bool(center and ((o['label'] in URGENT_LABELS and area >= URGENT_AREA)
+                                           or (expanding and area >= APPROACH_AREA)))
+            # Ordinary objects are announced once, then stay quiet for INFO_COOLDOWN_SECONDS.
+            quiet = not t['urgent'] and not finding and now-self.info_spoken.get((o['label'], o['position']), -1e9) < INFO_COOLDOWN_SECONDS
+            if (finding or central or side_hazard) and t['hits'] >= 2 and not quiet and (t['spoken'] < 0 or changed and now-t['spoken'] >= 5):
                 candidates.append(t)
         if candidates and now-self.last_alert >= 4:
             t = max(candidates, key=lambda t: (
+                t.get('urgent', False),
                 HAZARD_PRIORITY.get(t['object']['label'], 1),
                 t['object']['position'] == 'center',
                 now < self.find_chair_until and t['object']['label'] == 'chair',
@@ -95,5 +125,9 @@ class ObstacleTracker:
             self.last_alert = now
             obj = t['object']
             position = 'ahead' if obj['position'] == 'center' else obj['position']
-            self.event = dict(id=self.sequence, ts=now, text=f"{obj['label'].capitalize()} {position}.")
+            urgent = bool(t.get('urgent'))
+            if not urgent:
+                self.info_spoken[(obj['label'], obj['position'])] = now
+            self.event = dict(id=self.sequence, ts=now, text=f"{obj['label'].capitalize()} {position}.",
+                              urgent=urgent, kind='urgent' if urgent else 'info', label=obj['label'])
         return self.event

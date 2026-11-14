@@ -1,0 +1,136 @@
+{
+  "date": "2026-11-14",
+  "timezone": "Asia/Beirut",
+  "physical_phone_tested": false,
+  "python_tests_passed": 165,
+  "browser_speech_tests_passed": 7,
+  "yolo": {
+    "checkpoint": "models/yolov8s-worldv2.pt",
+    "yolo_architecture": "yolov8s-worldv2.yaml",
+    "prompts": 119,
+    "device": "cpu",
+    "yolo_ms": [
+      344,
+      143
+    ]
+  },
+  "depth": {
+    "model_load_ms": 7059,
+    "standalone_ms": 543,
+    "concurrent_inference_ms": 1099,
+    "concurrent_request_ms": 1217,
+    "example_distance_m": 3.8,
+    "ground_truth_available": false,
+    "sha256": "e990eb82fbf11b05b7813261196a2b841bdcf5a05f64396724a8987fa90504a3"
+  },
+  "gemma": {
+    "model": "gemma3:4b",
+    "image_requests": 1,
+    "wall_ms": 60617,
+    "engine": "local evidence",
+    "outcome": "60-second timeout; no usable generated answer",
+    "real_multilingual_generation_verified": false
+  },
+  "concurrency": {
+    "frames_received_during_gemma": 192,
+    "detections_advanced_during_gemma": true,
+    "safety_wall_ms": 11,
+    "gemma_pending_during_urgent_requests": true
+  },
+  "ocr": {
+    "fixture_count": 6,
+    "fixture_cer": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "camera_api_generated_input": [
+      {
+        "language": "en",
+        "exact_transcription": true,
+        "engine": "local OCR",
+        "speech_lang": "en",
+        "text_direction": "auto",
+        "latency_ms": 909
+      },
+      {
+        "language": "fr",
+        "exact_transcription": true,
+        "engine": "local OCR",
+        "speech_lang": "fr",
+        "text_direction": "auto",
+        "latency_ms": 827
+      },
+      {
+        "language": "ar",
+        "exact_transcription": true,
+        "engine": "local OCR",
+        "speech_lang": "ar",
+        "text_direction": "rtl",
+        "latency_ms": 771
+      }
+    ],
+    "photo_notes": "Deodorant printed label partially transcribed. The misleadingly named stop-sign-clear.jpg shows a hand gesture and no printed stop sign; empty OCR is not a stop-sign recognition failure."
+  },
+  "whisper": {
+    "text": "Where is the chair?",
+    "language": "en",
+    "supported": true,
+    "milliseconds": 2727,
+    "generated_audio": true
+  },
+  "semantic_embedding_dimensions": 384,
+  "privacy": {
+    "samples": [
+      {
+        "case": "one-face",
+        "expected_faces": 1,
+        "detected_faces": 1,
+        "median_filter_and_encode_ms": 6.19
+      },
+      {
+        "case": "two-faces",
+        "expected_faces": 2,
+        "detected_faces": 2,
+        "median_filter_and_encode_ms": 29.28
+      },
+      {
+        "case": "small-face",
+        "expected_faces": 1,
+        "detected_faces": 1,
+        "median_filter_and_encode_ms": 11.61
+      },
+      {
+        "case": "angled-face",
+        "expected_faces": 1,
+        "detected_faces": 1,
+        "median_filter_and_encode_ms": 9.16
+      },
+      {
+        "case": "no-face",
+        "expected_faces": 0,
+        "detected_faces": 0,
+        "median_filter_and_encode_ms": 9.67
+      }
+    ]
+  },
+  "tls": {
+    "physical_phone_tested": false,
+    "transport_probe_only": true,
+    "host": "192.168.1.8",
+    "verified_sha256": "463d26a4ae954c9108aaa613cba1c99f61d4e28491b0741242eb2a66c4ed9f87",
+    "apk_public_ca_trust_verified": true,
+    "wrong_hostname_rejected": true,
+    "windows_system_trust_verified": true
+  },
+  "apk": {
+    "build": "assembleDebug successful",
+    "bytes": 48818668,
+    "sha256": "258181f93727208621b9eae176b454b91b44b66e4ffc7bdb20cdda1e2d54c907",
+    "bundled_ca_matches": true,
+    "reinstall_required": true
+  }
+}

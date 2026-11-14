@@ -20,13 +20,30 @@ final class Api {
         return send(path, body == null ? null : body.toString().getBytes(StandardCharsets.UTF_8), "application/json");
     }
 
+    /** HTTP failure with its status code, so callers can tell "unavailable" from "bad request". */
+    static final class HttpException extends IOException {
+        final int code;
+        HttpException(int code, String path) { super("Server returned HTTP " + code + " for " + path); this.code = code; }
+    }
+
+    /** Uploads one in-memory file as multipart/form-data field "file". */
+    JSONObject upload(String path, String filename, String type, byte[] data) throws Exception {
+        String boundary = "worldlens" + Long.toHexString(System.nanoTime());
+        ByteArrayOutputStream body = new ByteArrayOutputStream(data.length + 256);
+        body.write(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + filename
+                + "\"\r\nContent-Type: " + type + "\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+        body.write(data);
+        body.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+        return send(path, body.toByteArray(), "multipart/form-data; boundary=" + boundary);
+    }
+
     JSONObject send(String path, byte[] body, String contentType) throws Exception {
         URI uri = base.resolve("/api/" + path);
         HttpURLConnection c = (HttpURLConnection) uri.toURL().openConnection();
         try {
             c.setInstanceFollowRedirects(false);
             c.setConnectTimeout(8000);
-            c.setReadTimeout("image/jpeg".equals(contentType) ? 4000 : 60000);
+            c.setReadTimeout("image/jpeg".equals(contentType) ? 4000 : (path.equals("ask") ? 70000 : path.startsWith("transcribe") ? 60000 : 10000));
             cookies.get(uri, java.util.Collections.emptyMap()).forEach((key, values) -> {
                 for (String value : values) c.addRequestProperty(key, value);
             });
@@ -41,7 +58,7 @@ final class Api {
             }
             int code = c.getResponseCode();
             cookies.put(uri, c.getHeaderFields());
-            if (code != 200) throw new IOException("Server returned HTTP " + code + " for " + path);
+            if (code != 200) throw new HttpException(code, path);
             try (BufferedReader in = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
                 StringBuilder result = new StringBuilder();
                 String line;

@@ -175,9 +175,9 @@ def test_grounded_safety_observation(tmp_path):
     frames=[dict(objects=[obj()],ocr='')]
     for q in ('What is in front of me?', 'Is it safe to walk?'):
         text=a.answer(q,frames,'en')['text']
-        assert 'chair' in text and 'center' in text
+        assert 'chair' in text and ('center' in text or 'Ahead of you' in text)
         if q.startswith('Is it safe'):
-            assert 'unconfirmed' in text
+            assert 'cannot judge whether a route is safe' in text
         assert 'cannot fully answer' not in text
 
 
@@ -200,8 +200,8 @@ def test_safety_question_uses_image_for_visible_obstruction(tmp_path,monkeypatch
             ocr='',
         ),
     ],'en')
-    assert 'wall left' in result['text']
-    assert 'stairs center' in result['text']
+    assert 'On your left: a wall' in result['text']
+    assert 'Ahead of you: stairs' in result['text']
     assert 'cannot judge whether a route is safe' in result['text']
     assert result['uncertain'] and result['engine']=='YOLO-World live detection'
     assert result['model_timing'] is None
@@ -269,7 +269,7 @@ def test_safety_detection_description_remains_multilingual_without_gemma(tmp_pat
     ))
     cases=(
         ('fr','Puis-je marcher ?','mur','à gauche'),
-        ('ar','أتحرك؟','جدار','اليسار'),
+        ('ar','أتحرك؟','جدار','يسار'),
     )
     for lang,question,label,position in cases:
         result=assistant.answer(question,[
@@ -280,7 +280,7 @@ def test_safety_detection_description_remains_multilingual_without_gemma(tmp_pat
                 ocr='',
             ),
         ],lang)
-        assert label in result['text'] and position in result['text']
+        assert label in result['text'] and position.replace('à ', '') in result['text']
         assert result['uncertain'] and result['model_timing'] is None
 
 
@@ -347,7 +347,7 @@ def test_live_safety_question_uses_only_fresh_detector_snapshot(tmp_path,monkeyp
         })
         assert response.status_code==200,response.text
         answer=response.json()
-        assert 'wall left' in answer['text'] and 'stairs center' in answer['text']
+        assert 'On your left: a wall' in answer['text'] and 'Ahead of you: stairs' in answer['text']
         assert 'cannot judge whether a route is safe' in answer['text']
         assert answer['processing_timing']['live_detection_available'] is True
         assert answer['processing_timing']['live_detection_age_ms'] < 3000
@@ -370,7 +370,8 @@ def test_assistance_auth_and_staleness(client,app):
     waiting=client.get('/api/devices/test/assistance').json()
     assert waiting['state']=='waiting'
     assert 'analysis is delayed' in waiting['text']
-    service.status('test')['analyzed_at']=time.time()
+    now=time.time()
+    service.status('test').update(analyzed_at=now, detector_snapshot=dict(ts=now,quality='accepted',generation=0,objects=[]))
     assert client.get('/api/devices/test/assistance').json()['state']=='active'
 
 
@@ -407,6 +408,7 @@ def _assert_gemma_does_not_block_assistance(client,app,monkeypatch):
     service.status('test').update(
         state='live',last_seen=now,quality='accepted',analyzed_at=now,
     )
+    service.status('test')['detector_snapshot']=dict(ts=now,quality='accepted',generation=0,objects=[obj(0,'stairs')])
     tracker=ObstacleTracker()
     tracker.update([obj(0,'stairs')],now-1)
     event=tracker.update([obj(0,'stairs')],now)
@@ -458,7 +460,7 @@ def test_location_answers_filter_to_requested_camera_side(tmp_path):
     assert a.fallback('What is on my left?',frames,'en')=='Detected in the camera view: door left. Distances and path safety are unconfirmed.'
     assert a.fallback('Qu’est-ce qu’il y a à gauche ?',frames,'fr')=='porte à gauche'
     navigation=a.answer('Should I move left or right?',frames,'en')['text']
-    assert 'door left' in navigation and 'chair center' in navigation
+    assert 'On your left: a door' in navigation and 'Ahead of you: a chair' in navigation
     assert 'cannot judge whether a route is safe' in navigation
 
 

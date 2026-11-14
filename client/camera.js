@@ -208,10 +208,10 @@ async function pollAssistance() {
     const lang=$('language').value;
     const data=await api(`/devices/${device}/assistance?lang=${encodeURIComponent(lang)}`);
     if (!stream || generation!==startupGeneration) return;
-    let text='';
+    let text='', eventKind='alert';
     if(data.state!=='active') {
       if(data.state!==alertState || Date.now()-alertAt>20000) text=data.text;
-    } else if(data.event && data.event.id!==alertId) text=data.event.text;
+    } else if(data.event && data.event.id!==alertId) { text=data.event.text; eventKind=data.event.urgent ? 'alert' : (data.event.kind==='guidance' ? 'guidance' : 'info'); }
     if(text) {
       $('obstacleStatus').textContent=text;
       if(data.state==='disconnected' && Date.now()-cameraStartedAt<10000 && peer?.connectionState!=='failed') {
@@ -219,7 +219,7 @@ async function pollAssistance() {
       } else {
         alertState=data.state; alertAt=Date.now();
         if(data.event) alertId=data.event.id;
-        window.queueWorldLensSpeech?.(text,lang,'alert');
+        window.queueWorldLensSpeech?.(text,lang,eventKind);
       }
     } else alertState=data.state;
   } catch(e) {

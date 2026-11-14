@@ -47,7 +47,7 @@ def test_door_without_image_model_uses_detector_hints_but_not_ocr(tmp_path,monke
     assert result['door_state']=='unknown'
     assert result['uncertain'] and result['engine']=='detector fallback'
     assert 'unrelated noisy text' not in result['text']
-    assert 'does not confirm' in result['text']
+    assert 'cannot reliably determine whether it is open' in result['text']
 
 
 def test_invalid_local_qwen_response_keeps_timing_and_returns_unknown(tmp_path,monkeypatch):

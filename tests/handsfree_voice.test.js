@@ -167,13 +167,27 @@ async function runVoiceAnswer(speechEvent, queueAlert = false, alertDuringProces
   }
   if (queueAlert) {
     const responseUtterance = utterance;
-    window.queueWorldLensSpeech('Stairs left.', 'en', 'alert');
-    for (let attempt = 0; attempt < 100 && utterances.length < 2; attempt++) {
-      await new Promise(resolve => setTimeout(resolve, 10));
+    if (queueAlert === 'info') {
+      // An ordinary detection ("Chair ahead.") must never cut or follow an answer in progress.
+      window.queueWorldLensSpeech('Chair ahead.', 'en', 'info');
+      await new Promise(resolve => setTimeout(resolve, 50));
+      assert.equal(utterances.length, 1, 'ordinary object announcement must not interrupt the answer');
+      responseUtterance.onend();
+      await new Promise(resolve => setTimeout(resolve, 50));
+      assert.equal(utterances.length, 1, 'ordinary object announcement is dropped, not queued behind the answer');
+    } else {
+      window.queueWorldLensSpeech('Stairs left.', 'en', 'alert');
+      for (let attempt = 0; attempt < 100 && utterances.length < 2; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.equal(utterances.length, 2, 'obstacle alert should start immediately');
+      responseUtterance.onerror({ error: 'interrupted' });
+      utterances[1].onend();
+      for (let attempt = 0; attempt < 100 && utterances.length < 3; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      if (utterances[2]) utterances[2].onend();
     }
-    assert.equal(utterances.length, 2, 'obstacle alert should start immediately');
-    responseUtterance.onerror({ error: 'interrupted' });
-    utterances[1].onend();
   } else if (!alertDuringProcessing) {
     speechEvent(utterance);
   }
@@ -249,3 +263,15 @@ for (const [language, text, direction, voice] of [
     assert.equal(answerDirection, direction);
   });
 }
+
+test('ordinary object detections never interrupt or duplicate a spoken answer', async () => {
+  const { utterances, cancelCount } = await runVoiceAnswer(null, 'info');
+  assert.equal(utterances[0].text, 'A chair is visible.');
+  assert.equal(utterances.length, 1);
+  assert.equal(cancelCount, 1, 'speech synthesis is cancelled only once, before the answer');
+});
+
+test('urgent warning interrupts an answer and the answer is spoken again afterwards', async () => {
+  const { utterances } = await runVoiceAnswer(null, true);
+  assert.deepEqual(utterances.slice(0, 3).map(u => u.text), ['A chair is visible.', 'Stairs left.', 'A chair is visible.']);
+});

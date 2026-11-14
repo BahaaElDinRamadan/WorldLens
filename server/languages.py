@@ -125,6 +125,7 @@ def cue_text(text, lang):
     if lang == 'en': return text
     if text in TURNS: return TURNS[text][lang == 'ar']
     name, _, side = text.rstrip('.').lower().rpartition(' ')
-    if name in LABELS and side in PLACES[lang]:
-        return LABELS[name][lang]+' '+PLACES[lang][side]+'.'
+    cue_names = {**LABELS, 'doorway': {'en':'doorway', 'fr':'ouverture de porte', 'ar':'فتحة الباب'}}
+    if name in cue_names and side in PLACES[lang]:
+        return cue_names[name][lang]+' '+PLACES[lang][side]+'.'
     return text

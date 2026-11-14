@@ -1,3 +1,5 @@
+> Latest integration audit: [14 November 2026](AI_INTEGRATION.md). Results below describe earlier verification and may differ from the current configuration.
+
 # OCR implementation and measured verification
 
 Verified locally on 11 November 2026. No models, language packs, datasets or dependencies were downloaded for this change. No GitHub push was performed.

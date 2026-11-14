@@ -59,7 +59,7 @@ except pymysql.OperationalError as exc:
         }
     }
     Write-Host "Dashboard: $origin/dashboard"
-    Write-Host "Local access code file: $codeFile"
+    Write-Host "Access code: APP_TOKEN in .env, or $codeFile when APP_TOKEN is empty."
 } finally {
     Pop-Location
 }

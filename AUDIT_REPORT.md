@@ -1,3 +1,5 @@
+> Latest integration audit: [14 November 2026](docs/AI_INTEGRATION.md). Results below describe earlier verification and may differ from the current configuration.
+
 # WorldLens comprehensive audit and improvement plan
 
 Audit date: 6 November 2026 (Asia/Beirut). Scope: the current `WorldLens/` application only. This is an audit, not an implementation change or a certification of safety.

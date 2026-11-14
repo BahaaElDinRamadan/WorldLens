@@ -18,7 +18,7 @@ class Settings:
     mysql_password: str = field(default_factory=lambda: os.getenv('MYSQL_PASSWORD', ''), repr=False)
     mysql_database: str = field(default_factory=lambda: os.getenv('MYSQL_DATABASE', 'worldlens'))
     data_dir: Path = field(default_factory=lambda: Path(os.getenv('DATA_DIR', str(ROOT / 'data'))))
-    token: str = field(default_factory=lambda: os.getenv('APP_TOKEN', ''))
+    token: str = field(default_factory=lambda: os.getenv('APP_TOKEN', ''), repr=False)
     keep_minutes: int = field(default_factory=lambda: max(1, int(os.getenv('KEEP_MINUTES', '10'))))
     max_frames: int = field(default_factory=lambda: max(10, int(os.getenv('MAX_FRAMES', '1500'))))
     vision: bool = field(default_factory=lambda: os.getenv('ENABLE_VISION', 'true').lower() == 'true')
@@ -27,9 +27,18 @@ class Settings:
     ice_servers: list = field(default_factory=lambda: json.loads(os.getenv('ICE_SERVERS', '[]')))
     vlm_base: str = field(default_factory=lambda: os.getenv('VLM_BASE_URL', '').rstrip('/'))
     vlm_model: str = field(default_factory=lambda: os.getenv('VLM_MODEL', ''))
-    vlm_key: str = field(default_factory=lambda: os.getenv('VLM_API_KEY', os.getenv('HF_TOKEN', '')))
+    vlm_key: str = field(default_factory=lambda: os.getenv('VLM_API_KEY', os.getenv('HF_TOKEN', '')), repr=False)
     detail_model: str = field(default_factory=lambda: os.getenv('LOCAL_DETAIL_MODEL', ''))
     allow_remote: bool = field(default_factory=lambda: os.getenv('ALLOW_REMOTE_AI', 'false').lower() == 'true')
+
+    depth_enabled: bool = field(default_factory=lambda: os.getenv('ENABLE_DEPTH', 'false').lower() == 'true')
+    depth_model_dir: Path = field(default_factory=lambda: Path(os.getenv('DEPTH_MODEL_DIR', str(ROOT/'models/depth-anything-v2-metric-indoor-small'))))
+    depth_threads: int = field(default_factory=lambda: max(1, min(4, int(os.getenv('DEPTH_CPU_THREADS', '2')))))
+    depth_timeout: float = field(default_factory=lambda: min(15, max(1, float(os.getenv('DEPTH_TIMEOUT_SECONDS', '8')))))
+    depth_max_age: float = field(default_factory=lambda: min(5, max(1, float(os.getenv('DEPTH_MAX_AGE_SECONDS', '3')))))
+    # Only set after measuring real distances (scripts/calibrate_depth.py). 1.0 = the model's own meters.
+    depth_scale: float = field(default_factory=lambda: min(2.0, max(.5, float(os.getenv('DEPTH_SCALE', '1.0')))))
+    depth_min_interval: float = field(default_factory=lambda: max(1, float(os.getenv('DEPTH_MIN_INTERVAL_SECONDS', '2'))))
 
     def prepare(self):
         self.data_dir.mkdir(parents=True, exist_ok=True)

@@ -1,3 +1,5 @@
+> Latest integration audit: [14 November 2026](AI_INTEGRATION.md). Results below describe earlier verification and may differ from the current configuration.
+
 # WorldLens test results
 
 These are observed results, not target results. The named official course PDF was not found in the repository or searched course folder, so this report evaluates the requirements supplied in the project request. Physical-device, participant, and representative held-out testing remain outstanding.

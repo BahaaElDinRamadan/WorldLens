@@ -1,5 +1,7 @@
 """World Lens: authenticated WebRTC ingest, retained visual memory and dashboard."""
 import asyncio
+import collections
+from types import SimpleNamespace
 import re
 from contextlib import asynccontextmanager, suppress
 import io
@@ -24,8 +26,10 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from .config import ROOT, Settings
 from .database import Database
 from .analysis import Analyzer
+from .obstacles import HAZARD_PRIORITY
+from .depth import DepthEstimator, wants_distance, select_objects, distance_reply, CENTER_Q, wants_door_state, door_reply, DOOR_LABELS
 from .privacy import get_privacy, PrivacyError, ProtectedImage
-from .assistant import Assistant, SAFETY_Q, UNCERTAIN, policy_reply, wants_text
+from .assistant import Assistant, SAFETY_Q, IDENTITY_Q, UNCERTAIN, policy_reply, wants_text
 from . import imaging, retrieval, guidance
 from .obstacles import ObstacleTracker, spatialize
 
@@ -33,6 +37,8 @@ log = logging.getLogger('worldlens')
 DEVICE_PATTERN = r'^[A-Za-z0-9_-]{1,64}$'
 MAX_ACTIVE_DEVICES = 6
 LIVE_DETECTION_MAX_AGE_SECONDS = 3
+DEPTH_HISTORY = 6
+BUILD = '2026-11-14-r3'  # reported in every answer so a stale server process is obvious
 Image.MAX_IMAGE_PIXELS = 16_000_000
 
 class MemoryImageParser(MultiPartParser):
@@ -100,6 +106,9 @@ class Service:
         self.db = Database(settings)
         self.analyzer = Analyzer(settings)
         self.assistant = Assistant(settings)
+        self.depth = DepthEstimator(settings)
+        self.depth_frames = {}
+        self.depth_history = {}  # last few analysed frames per device, newest last
         self.latest = {}  # Raw camera bytes remain local and in memory only.
         self.shared_latest = {}
         self.privacy = get_privacy(str(settings.face_model))
@@ -182,7 +191,7 @@ class Service:
                     if found['position']=='center' and ts < guide['expires']:
                         tracker = self.obstacles[device]
                         tracker.sequence += 1
-                        tracker.event = dict(id=tracker.sequence, ts=ts, text=f"{guide['target'].capitalize()} ahead.")
+                        tracker.event = dict(id=tracker.sequence, ts=ts, text=f"{guide['target'].capitalize()} ahead.", urgent=False, kind='guidance')
                         st.pop('object_guide', None)
             st['detector_snapshot'] = {
                 'ts': ts,
@@ -193,6 +202,14 @@ class Service:
                     if generation is None else generation
                 ),
             }
+            self.depth_frames[device] = {
+                'ts': ts, 'generation': self.generation.get(device, 0) if generation is None else generation,
+                'image': processed.copy(), 'objects': [dict(obj) for obj in objects],
+            }
+            # YOLO-World confidence flickers: a chair seen in the previous frame is often missing from
+            # the newest one. Keep a few recent frames so a question can use the freshest frame that
+            # actually contains the object (each frame keeps its own image and boxes together).
+            self.depth_history.setdefault(device, collections.deque(maxlen=DEPTH_HISTORY)).append(self.depth_frames[device])
             st['analyzed_at'] = ts
         frame_id = uuid.uuid4().hex
         path = self.settings.data_dir/'frames'/f'{frame_id}.jpg'
@@ -202,6 +219,106 @@ class Service:
         self.previous[device] = sig
         self.saved_at[device] = ts
         return f
+
+    def depth_candidate(self, data, generation, now):
+        """Freshest analysed frame from this camera session that contains the asked-about object."""
+        frames = list(self.depth_history.get(data.device, ()))
+        current = self.depth_frames.get(data.device)
+        if current is not None and all(f['ts'] != current['ts'] for f in frames):
+            frames.append(current)
+        fresh = [f for f in frames
+                 if f['generation'] == generation
+                 and 0 <= now - f['ts'] <= LIVE_DETECTION_MAX_AGE_SECONDS
+                 and (data.since is None or f['ts'] >= data.since)
+                 and (data.until is None or f['ts'] <= data.until)]
+        matching = [f for f in fresh if select_objects(data.question, f['objects'])]
+        return max(matching, key=lambda f: f['ts']) if matching else None, len(frames), len(fresh)
+
+    async def answer_distance(self, data):
+        generation = self.generation.get(data.device, 0)
+        started = time.time()
+        snapshot = self.current_detection_snapshot(data.device)
+        frame, held, fresh = (None, 0, 0)
+        if data.mode == 'live' and snapshot:
+            frame, held, fresh = self.depth_candidate(data, generation, started)
+        # Never attach an old depth map to boxes from another frame or camera session.
+        if data.mode != 'live' or not snapshot or not frame:
+            reason = ('not a live question' if data.mode != 'live' else 'no current detection snapshot (stale, blurred, disconnected or new session)' if not snapshot
+                      else f'the asked-about object is not in any of the {fresh} fresh frames ({held} held)')
+            log.info('Distance unavailable: device=%s question=%r reason=%s', data.device, data.question[:80], reason)
+            measurement = {'error': 'no current aligned camera detection'}
+        else:
+            objects = frame['objects']
+            measurement = await asyncio.to_thread(
+                self.depth.estimate, data.device, generation, frame['image'], objects, frame['ts'],
+            )
+            # Recheck stream state after inference, including disconnects and camera-session changes.
+            current = self.devices.get(data.device, {})
+            if (generation != self.generation.get(data.device, 0)
+                    or current.get('state') not in ('live', 'connected')
+                    or current.get('quality') in ('blur', 'exposure', 'analysis error')):
+                log.info('Distance rejected after inference: camera session changed or disconnected')
+                measurement = {'error': 'camera changed or measurement expired'}
+            elif measurement.get('error'):
+                log.info('Distance unavailable: device=%s reason=%s', data.device, measurement['error'])
+            else:
+                log.info('Distance available: device=%s labels=%s', data.device,
+                         [(o['label'], o.get('distance_m')) for o in select_objects(data.question, measurement.get('objects', []))])
+        return distance_reply(data.question, measurement, data.lang), generation
+
+    async def safety_distances(self, device, generation, snapshot):
+        """Metric distances for hazards in the exact frame the safety answer describes, or []."""
+        if not (self.settings.depth_enabled and self.depth.status.startswith('ready')):
+            log.info('Safety distance unavailable: depth model not ready (%s)', self.depth.status)
+            return []
+        frame = next((f for f in reversed(self.depth_history.get(device, ()))
+                      if f['ts'] == snapshot['ts'] and f['generation'] == generation), None)
+        if frame is None:
+            log.info('Safety distance unavailable: detection frame no longer held')
+            return []
+        wanted = [o for o in frame['objects'] if o['label'] in HAZARD_PRIORITY][:6]
+        if not wanted:
+            return []
+        try:
+            measurement = await asyncio.wait_for(asyncio.to_thread(
+                self.depth.estimate, device, generation, frame['image'], wanted, frame['ts']), 3.0)
+        except asyncio.TimeoutError:
+            log.info('Safety distance rejected: depth did not finish within 3 s; answering without it')
+            return []
+        current = self.devices.get(device, {})
+        if (measurement.get('error') or generation != self.generation.get(device, 0)
+                or current.get('state') not in ('live', 'connected')):
+            log.info('Safety distance rejected: %s', measurement.get('error') or 'camera session changed')
+            return []
+        log.info('Safety distance available: %s', [(o['label'], o.get('distance_m')) for o in measurement.get('objects', [])])
+        return measurement.get('objects', [])
+
+    async def answer_door(self, data):
+        """Door open/closed from depth geometry: fast, local, and never queued behind Gemma."""
+        generation = self.generation.get(data.device, 0)
+        now = time.time()
+        snapshot = self.current_detection_snapshot(data.device, now)
+        if not snapshot:
+            log.info('Door state unavailable: device=%s no current detection snapshot', data.device)
+            return door_reply(data.question, {'error': 'no current detection'}, data.lang, found=True), generation
+        frames = list(self.depth_history.get(data.device, ()))
+        current = self.depth_frames.get(data.device)
+        if current is not None and all(f['ts'] != current['ts'] for f in frames):
+            frames.append(current)
+        fresh = [f for f in frames if f['generation'] == generation and 0 <= now-f['ts'] <= LIVE_DETECTION_MAX_AGE_SECONDS]
+        with_door = [f for f in fresh if any(o['label'] in DOOR_LABELS for o in f['objects'])]
+        if not with_door:
+            log.info('Door state: no door in %d fresh frames', len(fresh))
+            return door_reply(data.question, None, data.lang, found=False), generation
+        frame = max(with_door, key=lambda f: f['ts'])
+        doors = [o for o in frame['objects'] if o['label'] in DOOR_LABELS]
+        measurement = await asyncio.to_thread(self.depth.estimate, data.device, generation, frame['image'], doors, frame['ts'], 'door')
+        current_state = self.devices.get(data.device, {})
+        if generation != self.generation.get(data.device, 0) or current_state.get('state') not in ('live', 'connected'):
+            measurement = {'error': 'camera session changed'}
+        reply = door_reply(data.question, measurement, data.lang)
+        log.info('Door state: device=%s state=%s evidence=%s metrics=%s', data.device, reply['door_state'], reply['door_evidence'], reply['door_metrics'])
+        return reply, generation
 
     def queue_privacy(self, frame, generation):
         device = frame['device']
@@ -330,6 +447,10 @@ class Service:
             for device, value in list(self.latest.items()):
                 if now-value[1]>15:
                     self.latest.pop(device,None)
+            for device, frame in list(self.depth_frames.items()):
+                if now-frame['ts']>15:
+                    self.depth_frames.pop(device, None)
+                    self.depth_history.pop(device, None)
             for device, value in list(self.shared_latest.items()):
                 if now-value[1]>15:
                     self.shared_latest.pop(device, None)
@@ -404,6 +525,8 @@ class Service:
 
     async def stop_peer(self, device):
         self.shared_latest.pop(device, None)
+        self.depth_frames.pop(device, None)
+        self.depth_history.pop(device, None)
         self.privacy_pending.pop(device, None)
         self.status(device).pop('object_guide', None)
         self.status(device).pop('heading', None)
@@ -427,17 +550,41 @@ def public_frame(f):
     return {k:v for k,v in f.items() if k not in ('path','embedding','text') and not k.startswith('_')} | {'image_url':f"/api/frames/{f['id']}/image"}
 
 
+def warm_vision(assistant):
+    import os
+    if os.getenv('WARM_VISION', 'true').lower() == 'false':
+        return
+    try:
+        assistant.probe_vision()
+    except Exception:
+        log.warning('Image model probe crashed', exc_info=True)
+
+
+def warm_speech():
+    import os
+    if os.getenv('WARM_SPEECH', 'true').lower() == 'false':
+        return
+    try:
+        from .speech import warmup
+        warmup()
+    except Exception:
+        log.warning('Speech model warm-up failed; the first spoken question will load it instead.', exc_info=True)
+
+
 def create_app(settings=None):
     service = Service(settings or Settings())
 
     @asynccontextmanager
     async def lifespan(app):
         # Per-session cookies use fresh random values, never the access code itself.
-        print('\nWORLD LENS access code:',service.settings.token,'\n',flush=True)
+        print('WORLD LENS: access code configured in .env or data/.access-code.', flush=True)
         worker = asyncio.create_task(service.worker())
         retention = asyncio.create_task(service.retain())
         memory = asyncio.create_task(service.memory_worker())
         privacy = asyncio.create_task(service.privacy_worker())
+        depth_warmup = asyncio.create_task(asyncio.to_thread(service.depth.warmup))
+        speech_warmup = asyncio.create_task(asyncio.to_thread(warm_speech))
+        vision_warmup = asyncio.create_task(asyncio.to_thread(warm_vision, service.assistant))
         yield
         await asyncio.gather(*(service.stop_peer(d) for d in list(service.peers)))
         for task in list(service.receive_tasks):
@@ -447,7 +594,8 @@ def create_app(settings=None):
         retention.cancel()
         memory.cancel()
         privacy.cancel()
-        await asyncio.gather(worker,retention,memory,privacy,return_exceptions=True)
+        await asyncio.gather(worker,retention,memory,privacy,depth_warmup,speech_warmup,vision_warmup,return_exceptions=True)
+        await asyncio.to_thread(service.depth.close)
 
     app = FastAPI(title='World Lens',version='2.0.0',lifespan=lifespan)
     app.state.service = service
@@ -495,7 +643,7 @@ def create_app(settings=None):
     speech_lock = asyncio.Lock()
 
     @api.post('/transcribe')
-    async def transcribe(file: UploadFile = File(...)):
+    async def transcribe(file: UploadFile = File(...), lang: str | None = Query(default=None, pattern='^(en|fr|ar)$')):
         from .speech import (
             transcribe_audio,
             MAX_AUDIO_BYTES
@@ -540,7 +688,8 @@ def create_app(settings=None):
                 result = await asyncio.to_thread(
                     transcribe_audio,
                     raw,
-                    suffix
+                    suffix,
+                    lang
                 )
         except ValueError as exc:
             raise HTTPException(
@@ -554,6 +703,8 @@ def create_app(settings=None):
                 'Speech recognition is unavailable.'
             )
 
+        log.info('Voice request: bytes=%d type=%s hint=%s -> language=%s chars=%d',
+                 len(raw), content_type, lang, result.get('language'), len(result.get('text', '')))
         return result
 
 
@@ -571,7 +722,7 @@ def create_app(settings=None):
             and now-st.get('last_seen', 0) <= 5
             for st in service.devices.values()
         )
-        return {'ready':service.ready,'analysis':dict(service.analyzer.status, privacy=service.privacy.status),'answer_mode':service.assistant.configuration(), 'detailed_vision':bool(service.settings.detail_model),
+        return {'ready':service.ready,'depth':service.depth.status,'analysis':dict(service.analyzer.status, privacy=service.privacy.status),'answer_mode':service.assistant.configuration(), 'detailed_vision':bool(service.settings.detail_model),
                 'retention_minutes':service.settings.keep_minutes,
                 'queue_size':service.queue.qsize(),
                 'processing': {
@@ -605,13 +756,46 @@ def create_app(settings=None):
             if cue != guide['last'] and not guide.get('scanning') and now-guide['changed'] >= 2:
                 guide.update(last=cue, changed=now)
                 tracker.sequence += 1
-                guide['cue_event'] = dict(id=tracker.sequence, ts=now, text=cue)
+                guide['cue_event'] = dict(id=tracker.sequence, ts=now, text=cue, urgent=False, kind='guidance')
                 if cue.startswith('Scan slightly'):
                     guide['scanning'] = True
             cue_event = guide.get('cue_event')
             if cue_event and cue_event['text'] == cue and now-cue_event['ts'] < 3:
                 return {'state':'active', 'event':dict(cue_event, text=guidance.cue_text(cue_event['text'],lang))}
-        return {'state':'active', 'event':None}
+        visible = tracker.visible_info(now) if tracker else None
+        if visible:
+            visible = dict(visible, text=guidance.cue_text(visible['text'],lang))
+        return {'state':'active', 'event':None, 'visible':visible}
+
+    @api.get('/devices/{device}/depth-probe')
+    async def depth_probe(device: str, label: str = Query(default='chair', max_length=40)):
+        """Measure `label` in the newest fresh frame and return every number needed to judge the result.
+
+        For calibration with a tape measure (scripts/probe_distance.py). Stores nothing, returns no image.
+        """
+        data = SimpleNamespace(device=device, question=f'how far is the {label}', since=None, until=None, mode='live')
+        generation = service.generation.get(device, 0)
+        now = time.time()
+        frame, held, fresh = service.depth_candidate(data, generation, now)
+        if frame is None:
+            return {'ok': False, 'reason': f'no fresh frame contains "{label}" ({fresh} fresh of {held} held)'}
+        wanted = [o for o in frame['objects'] if select_objects(data.question, [o])]
+        started = time.perf_counter()
+        measurement = await asyncio.to_thread(service.depth.estimate, device, generation, frame['image'], wanted, frame['ts'])
+        return {'ok': 'error' not in measurement, 'error': measurement.get('error'), 'label': label,
+                'frame_age_at_question_s': round(now - frame['ts'], 2), 'inference_ms': measurement.get('inference_ms'),
+                'depth_scale': service.settings.depth_scale, 'build': BUILD, 'wall_ms': round((time.perf_counter()-started)*1000),
+                'objects': [{k: o.get(k) for k in ('label', 'confidence', 'box', 'position', 'area_ratio', 'distance_m', 'distance_m_raw',
+                                                    'p10_m', 'p25_m', 'median_all_m', 'depth_spread_m', 'depth_samples', 'image_size')}
+                            for o in measurement.get('objects', [])]}
+
+    @api.get('/diagnostics')
+    async def diagnostics():
+        from . import speech
+        return {'build': BUILD, 'depth': service.depth.status, 'depth_scale': service.settings.depth_scale,
+                'speech_model_loaded': speech.get_speech_model.cache_info().currsize > 0,
+                'image_model_slow': service.assistant._vision_slow(), 'detector': service.analyzer.status.get('objects'),
+                'devices': {k: {f: v.get(f) for f in ('state', 'quality', 'analysis_ms', 'received', 'dropped')} for k, v in service.devices.items()}}
 
     @api.get('/config')
     async def config():
@@ -776,19 +960,37 @@ def create_app(settings=None):
             raise HTTPException(422,'Write or speak a question.')
         if data.since is not None and data.until is not None and data.since>data.until:
             raise HTTPException(422,'Start time must precede end time.')
-        live_safety_question = data.mode == 'live' and bool(SAFETY_Q.search(data.question)) and not wants_text(data.question)
+        # Camera-relative distance references do not ask for permission to walk.
+        distance_question = bool(
+            wants_distance(data.question) and not wants_text(data.question)
+            and not IDENTITY_Q.search(data.question)
+            and not SAFETY_Q.search(CENTER_Q.sub('', data.question))
+        )
+        live_safety_question = data.mode == 'live' and bool(SAFETY_Q.search(data.question)) and not wants_text(data.question) and not distance_question
+        door_state_question = bool(data.mode == 'live' and wants_door_state(data.question) and not wants_text(data.question)
+                                   and not distance_question and not live_safety_question)
+        urgent_question = live_safety_question or distance_question or door_state_question
+        route = 'distance' if distance_question else 'door-depth' if door_state_question else 'safety-walk' if live_safety_question else None
         if live_safety_question:
             log.info(
                 'Question routing: device=%s question=%r route=safety reason=live safety intent bypasses Gemma',
                 data.device,
                 data.question[:160].replace('\n', ' '),
             )
-        if not live_safety_question and service.ask_lock.locked():
+        if not urgent_question and service.ask_lock.locked():
             raise HTTPException(429,'Another question is processing. Please wait.')
-        async with _conditional_lock(service.ask_lock, not live_safety_question):
+        async with _conditional_lock(service.ask_lock, not urgent_question):
             start = time.perf_counter()
             stage_timing = {}
-            if live_safety_question:
+            if distance_question:
+                result, answer_generation = await service.answer_distance(data)
+                hits = []
+                stage_timing['distance_ms'] = round((time.perf_counter()-start)*1000)
+            elif door_state_question:
+                result, answer_generation = await service.answer_door(data)
+                hits = []
+                stage_timing['door_ms'] = round((time.perf_counter()-start)*1000)
+            elif live_safety_question:
                 st = service.devices.get(data.device, {})
                 now = time.time()
                 snapshot = service.current_detection_snapshot(data.device, now)
@@ -802,6 +1004,10 @@ def create_app(settings=None):
                 }] if current else []
                 answer_generation = service.generation.get(data.device, 0)
                 hits = []
+                if current:
+                    # Measured distances (never guessed) make the walking answer concrete; the answer
+                    # still states that safety cannot be established from a camera.
+                    model_frames[0]['_distances'] = await service.safety_distances(data.device, answer_generation, snapshot)
                 answer_started = time.perf_counter()
                 result = await asyncio.to_thread(
                     service.assistant.answer,
@@ -815,10 +1021,11 @@ def create_app(settings=None):
                     round(snapshot_age*1000) if current else None
                 )
                 stage_timing['live_detection_available'] = current
-            else:
+            elif not distance_question:
                 target = guidance.target_for(data.question) if not policy_reply(data.question, data.lang) else None
                 if target and wants_text(data.question):
                     target = None
+                route = 'locate-yolo' if target else 'assistant'
                 log.info(
                     'Question routing: device=%s question=%r route=%s reason=%s',
                     data.device,
@@ -826,7 +1033,7 @@ def create_app(settings=None):
                     'YOLO' if target else 'assistant',
                     f'location intent matched {target}' if target else 'no immediate detector-only target',
                 )
-            if not live_safety_question and target:
+            if not urgent_question and target:
                 lock_wait_started = time.perf_counter()
                 async with service.work_lock:
                     stage_timing['work_lock_wait_ms'] = round((time.perf_counter()-lock_wait_started)*1000)
@@ -845,7 +1052,7 @@ def create_app(settings=None):
                     if target == 'chair' and data.mode == 'live':
                         tracker = service.obstacles.setdefault(data.device, ObstacleTracker())
                         tracker.find_chair_until = time.time() + 60
-            elif not live_safety_question:
+            elif not urgent_question:
                 # Shared lock ensures retention cannot delete evidence during an answer.
                 lock_wait_started = time.perf_counter()
                 async with service.work_lock:
@@ -886,6 +1093,8 @@ def create_app(settings=None):
                             round((time.perf_counter()-snapshot_started)*1000),
                         )
                         raise
+                    for frame in model_frames:
+                        frame['_metric_depth'] = service.depth.context_for(data.device, answer_generation, frame['ts'])
                     stage_timing['snapshot_ms'] = round((time.perf_counter()-snapshot_started)*1000)
 
                 answer_started = time.perf_counter()
@@ -916,10 +1125,13 @@ def create_app(settings=None):
                 stage_timing['persistence_ms'] = round((time.perf_counter()-persistence_started)*1000)
                 stage_timing['total_ms'] = round((time.perf_counter()-start)*1000)
                 result['processing_timing'] = stage_timing
+                result['route'] = route
+                result['server_build'] = BUILD
             log.info(
-                'Question processed: device=%s mode=%s engine=%s processing_timing=%s model_timing=%s',
+                'Question processed: device=%s mode=%s route=%s engine=%s processing_timing=%s model_timing=%s',
                 data.device,
                 data.mode,
+                route,
                 result.get('engine'),
                 stage_timing,
                 result.get('model_timing'),

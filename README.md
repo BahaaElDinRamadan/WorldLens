@@ -1,6 +1,6 @@
 # World Lens
 
-For the Java APK and the current laptop setup, start with [Android and backend setup](ANDROID_SETUP.md). Use the CUDA-enabled Windows dependencies for this laptop.
+For the Java APK and the current laptop setup, start with [Android and backend setup](ANDROID_SETUP.md). This laptop uses CPU inference. See the [current AI integration report and setup](docs/AI_INTEGRATION.md).
 
 A VS Code project for **“An AI That Describes the World Out Loud”**, Multimedia Database and Image Processing, 2026–2027.
 
@@ -8,7 +8,7 @@ Run the Python server on a laptop. Use the responsive web assistant in Android C
 
 ## Local assistance update
 
-Continuous camera-relative obstacle alerts, IoU tracking/cooldowns, English/French/Arabic speech, and grounded safety-question observations are implemented. YOLO-World uses the included `yolov8s-worldv2.pt` checkpoint with targeted door/frame/handle, wall, window, mirror and furniture prompts. Live samples coalesce to each device's newest frame while one shared detector worker processes them; the server exposes the six-device demo limit and queue/drop diagnostics. This is not a tested six-phone throughput guarantee. Whisper transcription and browser speech synthesis run locally/on-device; no paid API is required. See [requirements status](docs/REQUIREMENTS_CHECKLIST.md), [measured verification](docs/TEST_RESULTS.md), and the [physical phone checklist](docs/DEMO_CHECKLIST.md). Do not recreate an existing environment or overwrite your working `.env`. No distance estimates or route-safety guarantees are provided.
+Continuous camera-relative obstacle alerts, IoU tracking/cooldowns, English/French/Arabic speech, and grounded safety-question observations are implemented. YOLO-World uses the included `yolov8s-worldv2.pt` checkpoint with targeted door/frame/handle, wall, window, mirror and furniture prompts. Live samples coalesce to each device's newest frame while one shared detector worker processes them; the server exposes the six-device demo limit and queue/drop diagnostics. This is not a tested six-phone throughput guarantee. Whisper transcription and browser speech synthesis run locally/on-device; no paid API is required. See [requirements status](docs/REQUIREMENTS_CHECKLIST.md), [measured verification](docs/TEST_RESULTS.md), and the [physical phone checklist](docs/DEMO_CHECKLIST.md). Do not recreate an existing environment or overwrite your working `.env`. On-demand approximate indoor metric distances are implemented; route safety cannot be established. Gemma remains configured, but the current real-image CPU test timed out after 60.6 seconds.
 
 ## Start here: Windows + VS Code
 
@@ -17,16 +17,17 @@ Use Python **3.12** (64-bit) and the VS Code Python extension. Extract the ZIP, 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\python.exe -m pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
-.\.venv\Scripts\python.exe -m pip install -r requirements-vision.txt
+.\.venv\Scripts\python.exe -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+.\.venv\Scripts\python.exe -m pip install -r requirements-depth.txt
 if (!(Test-Path .env)) { Copy-Item .env.example .env }
 .\.venv\Scripts\python.exe scripts/setup_models.py
+.\.venv\Scripts\python.exe scripts/setup_depth.py
 .\.venv\Scripts\python.exe run.py
 ```
 
 Model download is a one-time operation. It downloads approximately 600 MB for multilingual search. YOLO-World and standard YOLO weights are included in the ZIP. `setup_models.py` can download model assets if you clone the Git repository instead. The first faster-whisper transcription downloads its local base model if it is not already cached.
 
-Open **http://127.0.0.1:8000**. Enter the access code printed in the terminal. Press **Start camera**. Open **http://127.0.0.1:8000/dashboard** in another tab. Select the camera device in the dashboard dropdown.
+Open **http://127.0.0.1:8000**. Enter `APP_TOKEN` from your local `.env`, or the generated `data/.access-code` when no token is configured. Press **Start camera**. Open **http://127.0.0.1:8000/dashboard** in another tab. Select the camera device in the dashboard dropdown.
 
 For a smaller installation that runs before model setup, install `requirements.txt`. The dashboard reports which features are unavailable. Without the vision packages, object detection and semantic search are unavailable; keyword search and installed Tesseract OCR still work.
 
@@ -125,7 +126,16 @@ ALLOW_REMOTE_AI=true
 
 Select the model from the provider's current supported list. Your original hard-coded Gemma endpoint was replaced with configuration because hosted availability varies. Remote mode sends the question and up to three selected frames to that provider. Tokens stay on the server. Accounts may have quotas or costs. No credential is included, and no hosted generation has been claimed as tested.
 
-The app requests a structured JSON answer with an uncertainty flag. Door and obstacle questions include the actual recent image plus detector labels, confidence values and boxes as fallible hints. Unsupported, malformed or failed model responses fall back visibly to local evidence. In the verified local configuration, Ollama 0.40.15 listed `qwen3-vl:2b` and accepted image requests, but its 220-token response took 47.1 seconds, exhausted the budget (`done_reason=length`) and returned empty final content. A text probe also showed that `think:false` did not prevent thinking output. Vision calls now have a 15-second read timeout and report the model/response reason and phase timings; fallback object observations remain uncertain and do not establish route safety. End-to-end detailed VLM recognition is still unverified.
+The app sends actual face-filtered image pixels to the configured `gemma3:4b` tag, requests a short question-specific JSON answer in English, French or Arabic, and records its engine and timing. Local CPU requests send one latest image, use a 2048-token context and retain the existing 60-second read bound. The 14 November test sent one real image and timed out after 60.6 seconds; no usable Gemma answer was returned. Spoken failures now explicitly say the model could not answer. No alternate model is selected automatically. English/French/Arabic prompt and response routing passes mocked tests; successful multilingual Gemma inference remains unverified. See the [measured report](docs/AI_INTEGRATION.md) for evidence and practical improvements.
+
+## Approximate indoor distances
+
+Install `requirements-depth.txt`, run `scripts/setup_depth.py`, and set `ENABLE_DEPTH=true`. This downloads only the official Small indoor metric checkpoint (99,173,660-byte safetensors), pinned to its source revision. Existing compatible packages need no reinstall. The separate CPU worker loads once; estimation runs on demand, at most once every two seconds, on the same frame and coordinates used by YOLO. Results expire after three seconds. No continuous depth inference is enabled.
+
+Ask “How far is the chair?”, “How far is the door?”, “What is the closest obstacle?” or “How far is the object in front of me?”. French and Arabic equivalents use the same direct path. Urgent distance/safety questions bypass Gemma's question lock. The Android client has a separate urgent request executor and keeps voice input available during a pending visual answer. Newer answers take precedence over late older responses.
+
+Depth predictions remain metric floats, resize to the captured image dimensions, and use inset, trimmed sampling with invalid/mixed-depth rejection. Distances are approximate indoor camera-depth estimates, without ground-truth calibration or reliable outdoor/transparent/reflective-object performance. No detection or distance answer establishes that a path is safe. See [model setup and verification](docs/AI_INTEGRATION.md).
+
 
 ## Camera, speech and memory
 
@@ -256,3 +266,9 @@ OCR reuses the installed Tesseract English/French/Arabic packs, OpenCV preproces
 Newly retained images are face-filtered before JPEG storage and MySQL path insertion. A separate CPU worker applies strong pixelation and Gaussian blur to detected faces; YOLO obstacle observations continue independently. Server previews, timeline/evidence images and AI image requests use filtered pixels. The local camera preview and incoming upload remain unblurred, and historical files are filtered on read without rewriting their originals.
 
 Run `python scripts/setup_privacy.py` for the official 230 KB YuNet model, then restart WorldLens. Missing/failed face filtering blocks image storage and sharing. See [face privacy setup, measured performance and limitations](docs/PRIVACY.md). Detection can miss faces. The live Gemma CPU check hit its existing timeout; image-payload privacy and fallback tests passed.
+
+## Current verification and Android certificate
+
+The latest verification is [AI_INTEGRATION.md](docs/AI_INTEGRATION.md); older audit and benchmark documents describe historical configurations. The current laptop IP is `192.168.1.8`. Run `python scripts/setup_tls.py --address 192.168.1.8` before building the debug APK, then use the HTTPS command in [ANDROID_SETUP.md](ANDROID_SETUP.md). The script validates/reissues the server certificate as needed and bundles only the public local CA in the debug app. TLS hostname verification remains enabled. The rebuilt APK must be reinstalled; physical-phone testing is still required.
+
+Server startup and helpers no longer print access codes into logs. Use your local `.env` `APP_TOKEN`, or `data/.access-code` when no token is configured.

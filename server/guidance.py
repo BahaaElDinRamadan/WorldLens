@@ -16,6 +16,9 @@ ALIASES = {'tv':'television|television set|t v|télé|تلفاز|تليفزيو�
     'chair':'seat','mouse':'mice','knife':'knives','bed':'تخت','laptop':'لابتوب|كمبيوتر محمول'}
 for label,aliases in ALIASES.items():
     for name in aliases.split('|'): NAMES[normalize(name)] = label
+# Exact detector class names take precedence over broad aliases such as stairs/steps.
+for label in CLASSES:
+    NAMES[normalize(label)] = label
 OBJECT_NAME = re.compile(r'\b(?:'+'|'.join(map(re.escape,sorted(NAMES,key=len,reverse=True)))+r')\b')
 LOCATION = re.compile(r'\b(where|find|locate|looking for|guide|sit|seat|which direction|ou|trouv\w*|cherch\w*|localis\w*|asseoir|اين|وين|فين|ابحث|اجد|لاقي|بلاقي|اقعد|اجلس)\b')
 ASSISTANCE_MESSAGES = {

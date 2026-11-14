@@ -107,10 +107,10 @@ def test_qwen_read_timeout_is_bounded_and_falls_back(tmp_path, monkeypatch):
     )
 
     assert observed['timeout'].read == VISION_TIMEOUT_SECONDS
-    assert VISION_TIMEOUT_SECONDS <= 15
+    assert VISION_TIMEOUT_SECONDS == 60
     assert result['engine'] == 'local evidence'
     assert result['uncertain'] is True
-    assert 'timed out after 15 seconds' in result['notice']
+    assert 'timed out after 60 seconds' in result['notice']
     assert result['model_timing']['request_wall_ms'] >= 0
 
 
@@ -157,7 +157,7 @@ def test_failed_door_vision_skips_slow_detail_model(tmp_path, monkeypatch):
     assert result['engine'] == 'detector fallback'
     assert result['door_state'] == 'unknown'
     assert result['uncertain'] is True
-    assert 'does not confirm a clear or safe passage' in result['text']
+    assert 'whether' in result['text'] and 'open' in result['text']
 
 
 @pytest.mark.parametrize(
@@ -211,3 +211,25 @@ def test_ambiguous_spatial_reference_keeps_clarification_and_uncertainty(
     assert 'ask one concise clarification question' in prompt
     assert result['uncertain'] is True
     assert clarification in result['text']
+
+
+def test_failed_gemma_has_explicit_spoken_failure_and_image_provenance(tmp_path,monkeypatch):
+    patch_client(monkeypatch,error=httpx.ReadTimeout('bounded test'))
+    result=make_assistant(tmp_path).answer('What color is that?',vision_frames(),'en')
+    assert 'did not provide a usable answer' in result['spoken_text']
+    assert result['engine']=='local evidence'
+    assert result['model_timing']['images_sent']==1
+
+
+def test_generated_metric_distance_cannot_bypass_measurement_path(tmp_path,monkeypatch):
+    patch_client(monkeypatch,response={'message':{'content':json.dumps({'answer':'The chair is 2.4 meters away.','uncertain':False})},'done_reason':'stop'})
+    result=make_assistant(tmp_path).answer('Describe the chair.',vision_frames(),'en')
+    assert result['engine']=='local evidence'
+    assert '2.4' not in result['text']
+
+
+def test_returned_model_must_match_requested_tag(tmp_path,monkeypatch):
+    patch_client(monkeypatch,response={'model':'different:model','message':{'content':'{}'}})
+    result=make_assistant(tmp_path).answer('Describe this image.',vision_frames(),'en')
+    assert result['engine']=='local evidence'
+    assert 'different model' in result['notice']

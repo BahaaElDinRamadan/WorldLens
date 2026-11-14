@@ -39,10 +39,21 @@
   let pendingAlerts = [];
   let lastAlertText = '';
   let lastAlertAt = 0;
+  let activeSpeechText = '';
+  let activeSpeechLang = 'en';
+  let resumeAnswer = null;      // answer cut short by an urgent warning; spoken again afterwards
+  const infoSpoken = new Map(); // ordinary object announcements: never repeated inside the cooldown
+  let lastInfoAt = 0;
+  let lastSpeechEndAt = 0;
+  const infoCooldownMs = 30000;
+  const infoGapMs = 8000;
 
   const minimumSpeechMs = 350;
   const silenceMs = 850;
   const maximumRecordingMs = 15000;
+
+  // Focused diagnostics: pipeline stage and sizes only, never audio or transcripts.
+  const log = (stage, detail = '') => console.info('[WorldLens voice]', stage, detail);
 
   const button = get('micButton');
   const voiceCard = document.querySelector('.wl-voice-card');
@@ -79,8 +90,17 @@
   async function enable() {
     if (enabled) return;
 
+    if (window.isSecureContext === false) {
+      log('mic-blocked', 'insecure context ' + window.location?.origin);
+      show(
+        'The microphone needs HTTPS (or localhost). Open the https:// address of this server.',
+        'Microphone unavailable'
+      );
+      return;
+    }
     if (!navigator.mediaDevices?.getUserMedia ||
         !window.MediaRecorder) {
+      log('mic-blocked', 'getUserMedia or MediaRecorder missing');
       show(
         'Microphone recording is not supported by this browser.'
       );
@@ -98,6 +118,7 @@
         video: false
       });
       const audioTrack = microphone.getAudioTracks()[0];
+      log('mic-open', audioTrack ? audioTrack.label : 'no audio track');
       if (audioTrack) {
         audioTrack.onended = () => {
           if (enabled) {
@@ -137,6 +158,7 @@
       enabled = false;
       window.worldLensListening = false;
       button.setAttribute('aria-pressed', 'false');
+      log('mic-failed', error.name + ': ' + error.message);
 
       if (microphone) {
         microphone.getTracks().forEach(track => track.stop());
@@ -255,7 +277,7 @@
         }
 
         const blob = new Blob(chunks, {
-          type: currentRecorder.mimeType || type
+          type: currentRecorder.mimeType || type || 'audio/webm'
         });
 
         chunks = [];
@@ -273,10 +295,12 @@
 
         state = 'processing';
         window.worldLensListening = false;
+        log('recording-end', blob.size + ' bytes, voiced ' + Math.round(lastVoiceAt - voiceStartedAt) + ' ms');
         await processRecording(blob);
       };
 
       currentRecorder.start();
+      log('recording-start', type || 'default type');
 
       state = 'listening';
       window.worldLensListening = true;
@@ -378,12 +402,17 @@
         'question-audio'
       );
 
-      const response = await fetch('/api/transcribe', {
+      const hint = ['en', 'fr', 'ar'].includes(get('language').value) ? get('language').value : '';
+      const started = performance.now();
+      const response = await fetch('/api/transcribe' + (hint ? '?lang=' + hint : ''), {
         method: 'POST',
         body: formData
       });
 
-      const transcription = await response.json();
+      const transcription = await response.json().catch(() => ({}));
+      log('transcribed', 'http ' + response.status + ', ' + Math.round(performance.now() - started) +
+        ' ms, language ' + transcription.language + ', ' + (transcription.text || '').length + ' chars');
+      if (response.status === 401) window.dispatchEvent(new Event('authlost'));
 
       if (!response.ok) {
         throw new Error(
@@ -414,6 +443,7 @@
       }
 
       const lang = transcription.language;
+      log('question', lang + ', ' + question.length + ' chars -> /ask');
 
       get('question').value = question;
       get('language').value = lang;
@@ -490,6 +520,8 @@
       const answerLanguage =
         result.speech_lang || lang;
 
+      resumeAnswer = null;
+      log('answer', (result.engine || '?') + ', speech ' + answerLanguage);
       show('Answer ready. Starting speech playback...', 'Answering...');
       if (state === 'speaking' && activeSpeechKind === 'alert' && activeSpeechDone) {
         await activeSpeechDone;
@@ -531,7 +563,9 @@
     state = 'ready';
     show('Ready. Listening for your next question.', 'Ready');
     await drainAlerts();
-    if (enabled) await startListening();
+    // Let the loudspeaker tail die away so WorldLens never records its own answer.
+    await new Promise(resolve => setTimeout(resolve, 450));
+    if (enabled && state === 'ready') await startListening();
   }
 
   function speakAnswer(text, lang, kind = 'alert') {
@@ -553,6 +587,7 @@
       }
 
       const generation = ++speechGeneration;
+      log('speech-start', kind + ' ' + lang + ' ' + text.length + ' chars');
       state = 'speaking';
       window.worldLensListening = false;
 
@@ -571,6 +606,8 @@
           activeSpeechFinish = null;
           activeSpeechKind = null;
         }
+        lastSpeechEndAt = Date.now();
+        log('speech-end', kind + ' ' + (message || ''));
         if (enabled && generation === speechGeneration) {
           state = 'ready';
           show(message, 'Ready');
@@ -581,6 +618,7 @@
       activeSpeechDone = new Promise(done => { resolveActiveSpeech = done; });
       activeSpeechFinish = finish;
       activeSpeechKind = kind;
+      if (kind === 'response') { activeSpeechText = text; activeSpeechLang = lang; }
       const timeout = setTimeout(() => {
         finish('Speech playback timed out. The text answer is ready.');
         speechSynthesis.cancel();
@@ -624,7 +662,18 @@
 
   function queueSpeech(text, lang = 'en', kind = 'alert') {
     if (!text) return;
-    if (kind === 'alert' && !get('obstacleAlerts').checked) return;
+    if ((kind === 'alert' || kind === 'info' || kind === 'guidance') && !get('obstacleAlerts').checked) return;
+    if (kind === 'info' || kind === 'guidance') {
+      const now = Date.now();
+      const quiet = !enabled || state === 'idle' || state === 'ready';
+      const repeated = now - (infoSpoken.get(text) || 0) < infoCooldownMs;
+      const tooSoon = kind === 'info' && (now - lastInfoAt < infoGapMs || now - lastSpeechEndAt < 6000);
+      if (!quiet || pendingAlerts.length || (kind === 'info' && (repeated || tooSoon)) || speechSynthesis?.speaking) {
+        log('info-suppressed', text + ' (state ' + state + (repeated ? ', repeated' : '') + ')');
+        return;
+      }
+      if (kind === 'info') { infoSpoken.set(text, now); lastInfoAt = now; }
+    }
     if (!enabled) {
       if ('speechSynthesis' in window && 'SpeechSynthesisUtterance' in window) {
         if (kind === 'alert') window.speechSynthesis.cancel();
@@ -635,6 +684,7 @@
       return;
     }
     if (kind === 'alert') {
+      log('urgent', text);
       const now = Date.now();
       if (text === lastAlertText && now - lastAlertAt < 12000) return;
       lastAlertText = text;
@@ -646,6 +696,8 @@
       pendingAlerts.splice(discard >= 0 ? discard : 0, 1);
     }
     if (kind === 'alert' && state === 'speaking' && activeSpeechKind === 'response') {
+      resumeAnswer = { text: activeSpeechText, lang: activeSpeechLang };
+      log('answer-interrupted', 'urgent warning; will resume');
       activeSpeechFinish?.('Answer paused for an obstacle warning.');
       window.speechSynthesis.cancel();
       void drainAlerts();
@@ -675,9 +727,15 @@
     if (!enabled || !pendingAlerts.length ||
         ['processing', 'answering', 'speaking', 'listening'].includes(state)) return;
     const next = pendingAlerts.shift();
-    await speakAnswer(next.text, next.lang, next.kind);
+    await speakAnswer(next.text, next.lang, next.kind === 'alert' ? 'alert' : next.kind);
     if (enabled) {
       await drainAlerts(resumeAfter);
+      if (!pendingAlerts.length && resumeAnswer && state === 'ready') {
+        const again = resumeAnswer;
+        resumeAnswer = null;
+        log('answer-resumed', again.text.length + ' chars');
+        await speakAnswer(again.text, again.lang, 'response');
+      }
       if (resumeAfter && !pendingAlerts.length) await startListening();
     }
   }

@@ -9,7 +9,7 @@ from server.assistant import Assistant
 
 def main():
     print('Python:',sys.version.split()[0])
-    for name in ('fastapi','aiortc','ultralytics','sentence_transformers','pytesseract'):
+    for name in ('fastapi','aiortc','ultralytics','sentence_transformers','pytesseract','transformers','onnxruntime','faster_whisper'):
         print(name,':','installed' if importlib.util.find_spec(name) else 'MISSING')
     print('YOLO-World v2 weights:',YOLO_WORLD_WEIGHTS,'exists:',YOLO_WORLD_WEIGHTS.is_file())
     print('Semantic model:',(ROOT/'models/semantic').is_dir())
@@ -23,6 +23,9 @@ def main():
     settings=Settings();print('Answer configuration:',Assistant(settings).configuration())
     print('Face privacy model:',settings.face_model,'exists:',settings.face_model.is_file())
     print('Missing/failed face filtering blocks image storage and sharing; YOLO observations can continue.')
+    print('Depth enabled:',settings.depth_enabled,'model directory:',settings.depth_model_dir)
+    print('Depth safetensors exist:',(ROOT/settings.depth_model_dir/'model.safetensors').is_file())
+    print('Depth CPU threads:',settings.depth_threads,'max age:',settings.depth_max_age,'seconds; on demand only')
     print('Retention minutes:',settings.keep_minutes)
     print('Certificate/key exist:',(ROOT/'certs/cert.pem').is_file(),(ROOT/'certs/key.pem').is_file())
     print('No network/model API request was made. Run the application to verify live behavior.')
