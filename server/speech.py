@@ -1,5 +1,6 @@
 
 import logging
+import os
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -30,13 +31,58 @@ PROMPTS = {
 }
 
 
+def _expose_pip_cuda_libraries():
+    """Windows: make the cuBLAS/cuDNN DLLs installed by `pip install nvidia-cublas-cu12 nvidia-cudnn-cu12` loadable."""
+    if os.name != 'nt':
+        return
+    import site
+    import sys
+    for root in {*site.getsitepackages(), site.getusersitepackages(), *(p for p in sys.path if p.endswith('site-packages'))}:
+        nvidia = os.path.join(root, 'nvidia')
+        if os.path.isdir(nvidia):
+            for name in os.listdir(nvidia):
+                folder = os.path.join(nvidia, name, 'bin')
+                if os.path.isdir(folder):
+                    os.add_dll_directory(folder)
+                    os.environ['PATH'] = folder + os.pathsep + os.environ.get('PATH', '')
+
+
+def _wants_cuda():
+    want = os.getenv('WHISPER_DEVICE', 'auto').strip().lower()
+    if want not in {'auto', 'cuda', 'cpu'}:
+        raise ValueError('WHISPER_DEVICE must be auto, cuda or cpu')
+    if want == 'cpu':
+        return False
+    _expose_pip_cuda_libraries()
+    try:
+        import ctranslate2
+        return ctranslate2.get_cuda_device_count() > 0
+    except Exception:
+        return False
+
+
 @lru_cache(maxsize=1)
 def get_speech_model():
-    return WhisperModel(
-        "base",
-        device="cpu",
-        compute_type="int8"
-    )
+    """Whisper on the NVIDIA GPU when CTranslate2 can really use it, otherwise on the CPU.
+
+    WHISPER_DEVICE=auto|cuda|cpu, WHISPER_MODEL=base (default; larger models are a download you choose).
+    A GPU that is present but unusable (missing cuBLAS/cuDNN DLLs) falls back to the CPU with a warning
+    instead of failing the first spoken question.
+    """
+    name = os.getenv('WHISPER_MODEL', 'base').strip() or 'base'
+    if _wants_cuda():
+        try:
+            import numpy as np
+            model = WhisperModel(name, device='cuda', compute_type='float16')
+            list(model.transcribe(np.zeros(16000, dtype='float32'), language='en', beam_size=1)[0])  # proves the CUDA libraries load
+            log.info('Speech model "%s" running on the GPU (float16)', name)
+            return model
+        except Exception as exc:
+            if os.getenv('WHISPER_DEVICE', 'auto').strip().lower() == 'cuda':
+                raise
+            log.warning('GPU speech recognition unavailable (%s); using the CPU. See docs/SETUP_NEW_MACHINE.md.', str(exc)[:160])
+    log.info('Speech model "%s" running on the CPU (int8)', name)
+    return WhisperModel(name, device='cpu', compute_type='int8')
 
 
 def choose_language(probabilities, hint=None):

@@ -12,6 +12,8 @@ Continuous camera-relative obstacle alerts, IoU tracking/cooldowns, English/Fren
 
 ## Start here: Windows + VS Code
 
+**New machine or NVIDIA GPU?** Follow [docs/SETUP_NEW_MACHINE.md](docs/SETUP_NEW_MACHINE.md) (GPU PyTorch, model downloads, per-machine HTTPS).
+
 Use Python **3.12** (64-bit) and the VS Code Python extension. Extract the ZIP, then **File → Open Folder → multiproj**. All commands below run in that folder's VS Code terminal. These commands do not require activating a virtual environment or changing PowerShell execution policy.
 
 ```powershell

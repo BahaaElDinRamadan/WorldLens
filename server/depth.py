@@ -157,7 +157,7 @@ def door_reply(question, measurement, lang, found=True):
             'notice': 'Estimated from depth geometry, not from the detector label alone. A door can look open or closed in depth and still be locked, glass or partly open.'}
 
 
-def _serve(connection, model_dir, threads):
+def _serve(connection, model_dir, threads, device='auto'):
     """Spawn target: PyTorch thread limits affect only this process."""
     try:
         # Ctrl+C in the server console is delivered to this child too. The parent owns shutdown
@@ -171,14 +171,27 @@ def _serve(connection, model_dir, threads):
         config = json.loads((ROOT/model_dir/'config.json').read_text(encoding='utf-8'))
         validate_config(config)
         processor = AutoImageProcessor.from_pretrained(str(ROOT/model_dir), local_files_only=True, trust_remote_code=False)
-        model = AutoModelForDepthEstimation.from_pretrained(str(ROOT/model_dir), local_files_only=True, trust_remote_code=False).to('cpu').eval()
-        connection.send({'ready': True, 'parameters': sum(p.numel() for p in model.parameters())})
+        model = AutoModelForDepthEstimation.from_pretrained(str(ROOT/model_dir), local_files_only=True, trust_remote_code=False).eval()
+        chosen = 'cuda' if device in ('auto', 'cuda') and torch.cuda.is_available() else 'cpu'
+        if device == 'cuda' and chosen != 'cuda':
+            raise RuntimeError('DEPTH_DEVICE=cuda but PyTorch cannot access the GPU')
+        try:
+            model = model.to(chosen)
+            if chosen == 'cuda':  # prove a real forward pass works before reporting ready
+                with torch.inference_mode():
+                    model(pixel_values=torch.zeros(1, 3, 518, 518, device='cuda'))
+        except Exception:
+            if device == 'cuda':
+                raise
+            chosen = 'cpu'  # e.g. a PyTorch build without kernels for this GPU: fall back, do not fail
+            model = model.to('cpu')
+        connection.send({'ready': True, 'device': chosen, 'parameters': sum(p.numel() for p in model.parameters())})
         while True:
             message = connection.recv()
             image, objects = message[0], message[1]
             mode = message[2] if len(message) > 2 else 'objects'
             started = time.perf_counter()
-            inputs = processor(images=image, return_tensors='pt')
+            inputs = processor(images=image, return_tensors='pt').to(chosen)
             with torch.inference_mode():
                 output = model(**inputs)
                 # Keep metric floats. The pipeline's display image is normalized, not meters.
@@ -228,7 +241,7 @@ class DepthEstimator:
         self.status = 'loading'
         context = mp.get_context('spawn')
         self.connection, child = context.Pipe()
-        self.process = context.Process(target=_serve, args=(child, self.settings.depth_model_dir, self.settings.depth_threads), daemon=True)
+        self.process = context.Process(target=_serve, args=(child, self.settings.depth_model_dir, self.settings.depth_threads, self.settings.depth_device), daemon=True)
         self.process.start()
         child.close()
         if not self.connection.poll(45):
@@ -238,7 +251,7 @@ class DepthEstimator:
         if not result.get('ready'):
             self._stop()
             raise RuntimeError(result.get('error', 'Depth initialization failed'))
-        self.status = 'ready (CPU, on demand, indoor only)'
+        self.status = f"ready ({str(result.get('device', 'cpu')).upper()}, on demand, indoor only)"
 
     def warmup(self):
         if not self.settings.depth_enabled:

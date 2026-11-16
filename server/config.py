@@ -33,6 +33,7 @@ class Settings:
 
     depth_enabled: bool = field(default_factory=lambda: os.getenv('ENABLE_DEPTH', 'false').lower() == 'true')
     depth_model_dir: Path = field(default_factory=lambda: Path(os.getenv('DEPTH_MODEL_DIR', str(ROOT/'models/depth-anything-v2-metric-indoor-small'))))
+    depth_device: str = field(default_factory=lambda: os.getenv('DEPTH_DEVICE', 'auto').strip().lower())  # auto | cuda | cpu
     depth_threads: int = field(default_factory=lambda: max(1, min(4, int(os.getenv('DEPTH_CPU_THREADS', '2')))))
     depth_timeout: float = field(default_factory=lambda: min(15, max(1, float(os.getenv('DEPTH_TIMEOUT_SECONDS', '8')))))
     depth_max_age: float = field(default_factory=lambda: min(5, max(1, float(os.getenv('DEPTH_MAX_AGE_SECONDS', '3')))))

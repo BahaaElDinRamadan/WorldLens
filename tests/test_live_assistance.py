@@ -293,6 +293,8 @@ def test_slow_image_model_sends_overview_questions_to_the_fast_detector(tmp_path
         assert reply['engine'] == 'object detector' and reply['spoken_text'] and reply['speech_lang'] == lang
 
 
+@pytest.mark.skipif(not (ROOT / 'models/depth-anything-v2-metric-indoor-small/model.safetensors').is_file(),
+                    reason='run scripts/setup_depth.py first')
 def test_depth_worker_stops_quietly_on_console_interrupt(tmp_path):
     """Ctrl+C reaches the worker's blocking recv(); it must exit without a traceback (Windows console)."""
     import subprocess, sys
