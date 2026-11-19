@@ -1587,3 +1587,42 @@ body.worldlens-home
 .wl-voice-card.is-listening h1 {
   color: #664b3c;
 }
+/* ---------- Admin: Users panel, pairing and SOS ---------- */
+.users-panel { margin-bottom: 18px; }
+.users-panel .section-heading { align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+.user-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 14px; margin-top: 14px; }
+.user-card { border: 1px solid var(--line); border-radius: var(--radius); background: var(--white); padding: 14px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.user-card.is-online { border-color: #4f8a6b; }
+.user-card.is-sos { border: 2px solid var(--danger); box-shadow: 0 0 0 4px rgba(159, 53, 53, .12); }
+.user-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.user-head h3 { margin: 0; font-size: 1.05rem; overflow-wrap: anywhere; }
+.user-chips { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.chip-online { background: #e3f1e8; color: #23573b; }
+.chip-offline { background: var(--soft); color: var(--muted); }
+.chip-sos { background: var(--danger); color: #fff; font-weight: 700; }
+.user-media { aspect-ratio: 4 / 3; border-radius: 12px; background: var(--soft); display: grid; place-items: center; overflow: hidden; }
+.user-media img { width: 100%; height: 100%; object-fit: cover; }
+.user-body { display: grid; gap: 4px; font-size: .92rem; }
+.user-field { display: grid; grid-template-columns: 96px 1fr; gap: 8px; }
+.user-field-label { color: var(--muted); }
+.user-field-value { overflow-wrap: anywhere; }
+.user-field-value.warn { color: var(--danger); font-weight: 600; }
+.user-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.user-actions button { flex: 1 1 auto; }
+.user-message { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.user-message input { flex: 1 1 140px; min-width: 0; }
+.user-message select { flex: 0 0 auto; }
+.user-message .small { flex-basis: 100%; }
+.pair-panel { border: 1px dashed var(--line); border-radius: var(--radius); padding: 14px; margin-top: 12px; display: grid; gap: 12px; }
+.pair-form { display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; }
+.pair-form > div { flex: 1 1 220px; }
+.pair-result { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+.pair-result img { width: 220px; height: 220px; background: #fff; border-radius: 12px; border: 1px solid var(--line); }
+.pair-result > div { flex: 1 1 220px; min-width: 0; }
+.pair-code { font: 700 2rem/1.1 ui-monospace, Consolas, monospace; letter-spacing: .12em; margin: 6px 0; }
+.sos-banner { background: var(--danger); color: #fff; border-radius: var(--radius); padding: 12px 16px; margin-bottom: 14px; display: grid; gap: 8px; }
+.sos-banner a { color: #fff; text-decoration: underline; }
+.sos-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.sos-row button { margin-left: auto; }
+.sos-row button + button { margin-left: 0; }
+@media (max-width: 560px) { .user-field { grid-template-columns: 1fr; gap: 0; } .pair-result img { width: 100%; height: auto; } }

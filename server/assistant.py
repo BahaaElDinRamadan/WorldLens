@@ -23,6 +23,11 @@ VISION_TIMEOUT_SECONDS = 60
 UNCERTAIN = {'en':"I'm not sure. I don't have enough clear visual evidence.",
  'fr':"Je ne suis pas sûr. Je n'ai pas assez d'éléments visuels clairs.",
  'ar':'لست متأكدًا. لا تتوفر أدلة بصرية واضحة وكافية.'}
+# Used when the model DID answer but flagged low confidence. "No evidence" followed by an answer contradicts
+# itself (e.g. "not enough evidence... It says 'Sustainable cities'"), so this still admits doubt without that.
+HEDGE = {'en':"I'm not completely sure, but",
+ 'fr':"Je n'en suis pas certain, mais",
+ 'ar':'لست متأكدًا تمامًا، لكن'}
 SAFETY_REPLY = {'en':'I cannot judge whether a route is safe. Use your usual mobility aid and ask a person for help.',
  'fr':"Je ne peux pas juger si un trajet est sûr. Utilisez votre aide habituelle et demandez de l'aide à une personne.",
  'ar':'لا أستطيع تقييم سلامة الطريق. استخدم وسيلة المساعدة المعتادة واطلب المساعدة من شخص.'}
@@ -752,7 +757,9 @@ class Assistant:
                 return {'text':VISION_FAILED[lang]+' '+self.fallback(question,frames,lang), 'spoken_text':VISION_FAILED[lang], 'speech_lang':lang, 'engine':'local evidence','uncertain':True,'notice':'Generated answer failed the conservative safety or distance filter.'}
             uncertain = parsed['uncertain']
             if uncertain:
-                answer = UNCERTAIN[lang]+' '+answer
+                # A refusal-style answer already says it cannot tell; otherwise hedge the real content.
+                if not re.search(r"(?i)\b(not sure|cannot|can't|unable|unclear)\b|pas (sûr|certain)|ne peux|لا (أستطيع|يمكنني)|لست متأكد", answer):
+                    answer = f'{HEDGE[lang]} {answer[:1].lower() + answer[1:] if lang != "ar" else answer}'
             return {'text':answer,'spoken_text':answer,'speech_lang':lang,
                     'engine':'vision model','uncertain':uncertain,'notice':'',
                     'model_timing':parsed.get('_timing')}

@@ -246,7 +246,11 @@ def test_detected_door_label_alone_is_not_evidence_of_open_or_closed(live, monke
     frames[-1]['ts'] = service.devices['phone']['detector_snapshot']['ts']
     service.devices['phone']['detector_snapshot']['objects'] = [door]
     monkeypatch.setattr(service.depth, 'estimate', lambda *a, **k: {'error': 'depth busy or loading'})
+    # The image check is consulted when depth is not decisive; here it cannot tell either.
+    asked = []
+    monkeypatch.setattr(backend, 'request_vision', lambda settings, q, frames, system, tokens: asked.append(frames) or {'door_state': 'unknown'})
     reply = client.post('/api/ask', json={'device': 'phone', 'question': 'Is the door open?', 'mode': 'live'}).json()
+    assert asked and asked[0][0]['_image_bytes'][:2] == bytes([0xFF, 0xD8])  # a real JPEG of the frame was sent
     assert reply['door_state'] == 'unknown'
     assert 'cannot' in reply['text'].lower()
 
@@ -315,3 +319,18 @@ def test_only_the_windows_client_reset_error_is_hidden():
     other = ConnectionResetError(10053, 'aborted'); other.winerror = 10053
     assert flt.filter(record(reset)) is False
     assert flt.filter(record(other)) is True and flt.filter(record(RuntimeError('real failure'))) is True
+
+
+def test_door_state_combines_depth_and_image_observations():
+    from server.depth import combine_door, door_state_reply
+    assert combine_door('open', {'door_state': 'closed'})[0] == 'open'            # real opening wins
+    assert combine_door('partially open', None)[0] == 'partially open'
+    # Gemma often reports "inside visible" but still says closed: the observation decides.
+    assert combine_door('uncertain', {'inside_visible': True, 'door_state': 'closed'})[0] == 'partially open'
+    assert combine_door('uncertain', {'leaf_at_angle': False, 'gap_visible': False, 'inside_visible': False,
+                                      'door_state': 'closed'})[0] == 'closed'
+    assert combine_door('uncertain', None)[0] == 'uncertain'
+    for lang in ('en', 'fr', 'ar'):
+        for state in ('open', 'partially open', 'closed', 'uncertain'):
+            reply = door_state_reply(state, 'why', None, lang, 'engine', 'notice')
+            assert reply['text'] and 'safe' not in reply['text'].lower() and reply['uncertain'] is True

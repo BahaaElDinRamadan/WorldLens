@@ -145,7 +145,7 @@ Depth predictions remain metric floats, resize to the captured image dimensions,
 - **Recent frames:** up to three latest retained frames from that device.
 - **Search memory:** multilingual text embeddings over OCR and object labels plus keyword overlap. Time bounds are available on the dashboard. Empty or weak search results produce uncertainty.
 - **Speech:** English, French or Arabic recognition and output when the browser/OS supports them. Voice input may use the browser vendor's online service. The recognized question is shown before processing; speech failure or interruption returns the voice card to Ready while leaving the text answer visible. The transcript is editable before submission. Typed input always works. Install system voices for the languages you need.
-- **Privacy:** a shared demo access code protects the API, previews and stored images. Device histories are queried separately, but everyone with that code can inspect every device; there is no per-user tenant isolation or administrator role. Cookies expire after 12 hours and are invalidated on restart/logout.
+- **Privacy and roles:** the access code is the **admin** login for the dashboard. Each phone pairs once (QR code on the dashboard) and gets its own token, which only reaches its own camera, questions and history. See [Users, pairing and the admin dashboard](docs/PAIRING_AND_ADMIN.md). Admin sessions expire after 12 hours and on restart/logout; phone tokens persist until the admin removes the phone.
 - **Retention:** frames and question history expire after 10 minutes by default. The cleanup task runs every 30 seconds, with physical deletion delayed while an answer is using evidence. `MAX_FRAMES` caps stored frames. Downloaded source datasets and exported JSON files are outside automatic retention.
 - **Delete history:** stops the selected stream, deletes its retained images/questions and invalidates queued frames. The user must restart that camera to record again.
 
@@ -271,6 +271,6 @@ Run `python scripts/setup_privacy.py` for the official 230 KB YuNet model, then 
 
 ## Current verification and Android certificate
 
-The latest verification is [AI_INTEGRATION.md](docs/AI_INTEGRATION.md); older audit and benchmark documents describe historical configurations. The current laptop IP is `192.168.1.8`. Run `python scripts/setup_tls.py --address 192.168.1.8` before building the debug APK, then use the HTTPS command in [ANDROID_SETUP.md](ANDROID_SETUP.md). The script validates/reissues the server certificate as needed and bundles only the public local CA in the debug app. TLS hostname verification remains enabled. The rebuilt APK must be reinstalled; physical-phone testing is still required.
+The Android app no longer needs a CA bundled into the APK or a certificate for one fixed IP: it pins the server certificate it receives when pairing and follows the laptop across USB, Wi-Fi and tethering. Start the server with `python run.py` (HTTPS on all networks by default) and pair from the dashboard; see [docs/PAIRING_AND_ADMIN.md](docs/PAIRING_AND_ADMIN.md). Physical-phone testing is still required.
 
 Server startup and helpers no longer print access codes into logs. Use your local `.env` `APP_TOKEN`, or `data/.access-code` when no token is configured.

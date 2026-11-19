@@ -1,6 +1,7 @@
 'use strict';
 let active=false,timer=null,refreshing=false,previewDevice='',frameSignature='',historySignature='',lastQuestions=[];
 let manualSelection = false;
+let openedDevice = '';
 function isLive(st) {
   return st?.state === 'live' && Date.now()/1000 - st.last_seen < 5;
 }
@@ -61,6 +62,21 @@ function showLiveDetections(st,live,detectorStatus){
     ?`${st.dropped} sampled frame(s) coalesced or dropped; ${st.rejected_frames||0} rejected by quality checks.`
     :`${st.rejected_frames||0} frame(s) rejected by quality checks.`;
 }
+function showLocation(fix){
+  const link=$('locationLink');
+  if(!fix||!Number.isFinite(fix.lat)||!Number.isFinite(fix.lon)){
+    $('locationChip').textContent='No location';$('locationCoords').textContent='—';
+    $('locationDetail').textContent='The phone app shares its position while the camera is running, if location permission was granted.';
+    link.hidden=true;link.removeAttribute('href');return;
+  }
+  const age=Math.max(0,Date.now()/1000-fix.fix_ts);
+  $('locationChip').textContent=age<=30?'Live':'Last known';
+  $('locationCoords').textContent=`${fix.lat.toFixed(6)}, ${fix.lon.toFixed(6)}`;
+  const accuracy=Number.isFinite(fix.accuracy)?`Accurate to about ${Math.round(fix.accuracy)} m`:'Accuracy unknown';
+  const when=age<60?`${Math.round(age)} s ago`:`${Math.round(age/60)} min ago`;
+  $('locationDetail').textContent=`${accuracy} · updated ${when} (${localTime(fix.fix_ts)}). Indoors, GPS can be off by tens of metres.`;
+  link.href=`https://www.openstreetmap.org/?mlat=${fix.lat}&mlon=${fix.lon}#map=18/${fix.lat}/${fix.lon}`;link.hidden=false;
+}
 async function refresh(){
   if(!active||refreshing)return;refreshing=true;
   try{
@@ -70,6 +86,7 @@ async function refresh(){
     const selected = !manualSelection && streaming && !isLive(status.devices[current])
       ? streaming.device : current;
     const all=new Map(devices.map(d=>[d.device,d]));if(!all.has('dataset'))all.set('dataset',{device:'dataset',frames:0});
+    if(openedDevice&&!all.has(openedDevice))all.set(openedDevice,{device:openedDevice,frames:0});
     $('deviceSelect').replaceChildren();for(const d of all.values()){const o=node('option',`${d.device} (${d.frames||0} frames)`);o.value=d.device;$('deviceSelect').append(o);}$('deviceSelect').value=all.has(selected)?selected:all.keys().next().value;
     const query=new URLSearchParams({...filters(),q:$('search').value.trim()});
     const [frames,questions]=await Promise.all([api('/frames?'+query),api('/questions?device='+encodeURIComponent(device()))]);
@@ -80,6 +97,7 @@ async function refresh(){
     $('lastFrameTime').textContent=st.last_seen && st.received ? localTime(st.last_seen) : 'Waiting for video';
     $('savedCount').textContent=d.frames||0;$('analysisTime').textContent=st.analysis_ms==null?'—':(st.analysis_ms/1000).toFixed(1)+'s';$('qualityState').textContent=st.quality||'—';
     showLiveDetections(st,live,status.analysis.objects);
+    showLocation(st.location);
     $('liveChip').textContent=st.privacy==='blocked'?'Image privacy blocked':live?'Filtered preview · '+device():'No active stream';
     if(live){if(previewDevice!==device()){previewDevice=device();$('liveImage').src=`/api/devices/${device()}/preview?t=${Date.now()}`;}$('liveImage').hidden=false;$('liveEmpty').hidden=true;}
     else {previewDevice='';$('liveImage').removeAttribute('src');$('liveImage').hidden=true;$('liveEmpty').hidden=false;}
@@ -111,5 +129,11 @@ $('exportHistory').onclick=()=>{
   const blob=new Blob([JSON.stringify({device:device(),exported_at:new Date().toISOString(),questions:lastQuestions},null,2)],{type:'application/json'});
   const a=node('a');a.href=URL.createObjectURL(blob);a.download=`${device()}-questions.json`;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
 };
-window.addEventListener('authlost',()=>{active=false;clearInterval(timer);$('liveImage').removeAttribute('src');});
-initialize(async()=>{active=true;await refresh();clearInterval(timer);timer=setInterval(refresh,4000);});
+window.addEventListener('authlost',()=>{active=false;clearInterval(timer);$('liveImage').removeAttribute('src');if(window.stopUsers)window.stopUsers();});
+/** Called from the Users panel: show one user's stream, map, timeline and questions below. */
+window.openDevice=async device=>{
+  openedDevice=device;manualSelection=true;frameSignature='';historySignature='';
+  if(![...$('deviceSelect').options].some(o=>o.value===device)){const o=node('option',device);o.value=device;$('deviceSelect').append(o);}
+  $('deviceSelect').value=device;await refresh();$('explorer').scrollIntoView({behavior:'smooth'});
+};
+initialize(async()=>{active=true;await refresh();clearInterval(timer);timer=setInterval(refresh,4000);if(window.startUsers)window.startUsers();});

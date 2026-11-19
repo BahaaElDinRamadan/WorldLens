@@ -30,7 +30,10 @@ def app(tmp_path,monkeypatch):
     monkeypatch.setattr(Analyzer,'warmup',warmup)
     monkeypatch.setattr(Analyzer,'analyze',lambda self,img,**kwargs: ('EXIT DOOR',[{'label':'chair','confidence':.9,'box':[0,0,10,10]}],'EXIT DOOR chair',None))
     from server.testing import isolated_database
-    settings = Settings(data_dir=tmp_path,token='test-secret',vision=False,semantic=False,vlm_base='',vlm_model='')
+    # Real model loading (depth worker, Whisper/Gemma warm-ups from .env) is kept out of these API tests.
+    monkeypatch.setenv('WARM_SPEECH','false')
+    monkeypatch.setenv('WARM_VISION','false')
+    settings = Settings(data_dir=tmp_path,token='test-secret',vision=False,semantic=False,vlm_base='',vlm_model='',depth_enabled=False)
     with isolated_database(settings):
         yield create_app(settings)
 

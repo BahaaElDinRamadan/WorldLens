@@ -71,6 +71,7 @@ DOOR_LABELS = ('door', 'doorway')
 DOOR_MIN_AREA = .05      # a door smaller than this share of the view is too small to judge
 DOOR_CLOSED_AREA = .6    # "closed" needs the door to fill most of the view: no room beside it for an opening
 DOOR_OPEN_DEEP = .12     # share of the door region that lies far behind the door plane
+DOOR_GAP = .15           # share of the door's columns clearly behind its own plane: a leaf ajar / a gap
 
 
 def wants_door_state(question):
@@ -100,9 +101,19 @@ def door_metrics(depth, boxes):
         return None
     near = float(np.percentile(values, 10))
     p5, median, p95 = np.percentile(values, [5, 50, 95])
-    deep = float(np.mean(values >= near + max(2.0, near)))
+    # Space visible through the door: at least 1 m and 50 % farther than its nearest plane (a room, a corridor).
+    deep = float(np.mean(values >= near + max(1.0, .5*near)))
+    # A gap: whole columns of the door region that sit clearly behind the door's own plane (leaf ajar,
+    # opening beside a swung leaf). Column medians ignore handles, frames and small objects.
+    columns = np.nanmedian(np.where((region > .1) & (region < 19.8), region, np.nan), axis=0)
+    columns = columns[np.isfinite(columns)]
+    gap = 0.0
+    if columns.size >= 8:
+        plane = float(np.percentile(columns, 30))
+        gap = float(np.mean(columns > plane + max(.25, .1*plane)))
     return {'area_ratio': round(float(area_ratio), 3), 'near_m': round(near, 1), 'median_m': round(float(median), 1),
-            'spread_m': round(float(p95-p5), 2), 'deep_fraction': round(deep, 3), 'samples': int(values.size)}
+            'spread_m': round(float(p95-p5), 2), 'deep_fraction': round(deep, 3), 'gap_fraction': round(gap, 3),
+            'samples': int(values.size)}
 
 
 def classify_door(metrics):
@@ -113,10 +124,65 @@ def classify_door(metrics):
         return 'uncertain', 'the door is too small in the view'
     if metrics['deep_fraction'] >= DOOR_OPEN_DEEP:
         return 'open', 'space far behind the door plane is visible through it'
+    if metrics.get('gap_fraction', 0) >= DOOR_GAP:
+        return 'partially open', 'part of the door area lies clearly behind the door plane (a gap or a leaf ajar)'
     flat = metrics['spread_m'] <= max(.5, .15*metrics['median_m'])
-    if flat and metrics['deep_fraction'] < .02 and metrics['area_ratio'] >= DOOR_CLOSED_AREA:
+    if flat and metrics['deep_fraction'] < .02 and metrics.get('gap_fraction', 0) < .05 and metrics['area_ratio'] >= DOOR_CLOSED_AREA:
         return 'closed', 'a flat surface fills the door area and nothing lies behind it'
     return 'uncertain', 'the depth evidence is neither a flat closed surface nor an open space'
+
+
+DOOR_TAIL = {'en': ', but I cannot confirm the passage is unobstructed.',
+        'fr': ', mais je ne peux pas confirmer que le passage est d\u00e9gag\u00e9.',
+        'ar': '، لكنني لا أستطيع تأكيد أن الممر خالٍ من العوائق.'}
+DOOR_TEXT = {
+    'open': {'en': 'The door appears open',
+             'fr': 'La porte semble ouverte',
+             'ar': 'يبدو أن الباب مفتوح'},
+    'partially open': {'en': 'The door appears partly open',
+                       'fr': 'La porte semble entrouverte',
+                       'ar': 'يبدو أن الباب مفتوح جزئياً'},
+    'closed': {'en': 'The door appears closed',
+               'fr': 'La porte semble ferm\u00e9e',
+               'ar': 'يبدو أن الباب مغلق'},
+    'uncertain': {'en': 'I can see a door, but I cannot reliably determine whether it is open.',
+                  'fr': 'Je vois une porte, mais je ne peux pas d\u00e9terminer de mani\u00e8re fiable si elle est ouverte.',
+                  'ar': 'أرى باباً، لكنني لا أستطيع تحديد ما إذا كان مفتوحاً بشكل موثوق.'},
+}
+
+# Asked of the vision model when depth is not decisive. Gemma's own verdict often contradicts what it reports
+# seeing ("clothes visible inside ... closed"), so the state is decided in code from these observations.
+DOOR_CHECK_PROMPT = """You check whether doors in a photo are open. Look at EVERY door leaf in the image (room doors, wardrobe and cupboard doors).
+Step 1: is any leaf swung out at an angle (you see its edge or its back), or is there a dark gap between a leaf and the frame or the next leaf?
+Step 2: can you see what is behind or inside (another room, clothes, shelves, objects)?
+If step 1 or step 2 is yes, the door is "partially open" (or "open" if the opening is wide). Only answer "closed" when every leaf lies flat in its frame with no gap and nothing behind it is visible.
+Return only JSON: {"leaf_at_angle": bool, "gap_visible": bool, "inside_visible": bool, "door_state": "open|partially open|closed|unknown", "answer": one short sentence}."""
+
+
+def combine_door(depth_state, observed):
+    """Final state from depth geometry plus the image model's observations (dict or None)."""
+    if depth_state == 'open':
+        return 'open', 'depth: space far behind the door plane'
+    if depth_state == 'partially open':
+        return 'partially open', 'depth: part of the door area lies behind its plane'
+    if observed:
+        seen = [name for name, key in (('a leaf at an angle', 'leaf_at_angle'), ('a gap', 'gap_visible'),
+                                       ('the inside or the space behind', 'inside_visible')) if observed.get(key) is True]
+        if seen:
+            return 'partially open', 'image: ' + ', '.join(seen) + ' visible'
+        if observed.get('door_state') == 'closed':
+            return 'closed', 'image: every leaf flat in its frame, nothing visible behind'
+    return 'uncertain', 'neither depth nor the image was conclusive'
+
+
+def door_state_reply(state, why, metrics, lang, engine, notice):
+    if state in DOOR_TEXT:
+        text = DOOR_TEXT[state][lang] + (DOOR_TAIL[lang] if state != 'uncertain' else '')
+    else:
+        text = DOOR_TEXT['uncertain'][lang]
+    return {'text': text, 'spoken_text': text, 'speech_lang': lang, 'text_direction': 'rtl' if lang == 'ar' else 'auto',
+            'door_state': state if state in ('open', 'partially open', 'closed') else 'unknown', 'door_evidence': why,
+            'door_metrics': metrics, 'engine': engine, 'uncertain': True, 'notice': notice}
 
 
 def door_reply(question, measurement, lang, found=True):
@@ -134,24 +200,10 @@ def door_reply(question, measurement, lang, found=True):
         state, why = 'uncertain', measurement.get('error', 'no depth measurement') if measurement else 'no depth measurement'
     else:
         state, why = classify_door(metrics)
-        d = f"{metrics['near_m']:.1f}"
-        tail = {'en': ', but I cannot confirm the passage is unobstructed.',
-                'fr': ', mais je ne peux pas confirmer que le passage est d\u00e9gag\u00e9.',
-                'ar': '، لكنني لا أستطيع تأكيد أن الممر خالٍ من العوائق.'}[lang]
-        body = {
-            'open': {'en': 'The door appears open',
-                     'fr': 'La porte semble ouverte',
-                     'ar': 'يبدو أن الباب مفتوح'},
-            'closed': {'en': 'The door appears closed',
-                       'fr': 'La porte semble ferm\u00e9e',
-                       'ar': 'يبدو أن الباب مغلق'},
-            'uncertain': {'en': 'I can see a door, but I cannot reliably determine whether it is open.',
-                          'fr': 'Je vois une porte, mais je ne peux pas d\u00e9terminer de mani\u00e8re fiable si elle est ouverte.',
-                          'ar': 'أرى باباً، لكنني لا أستطيع تحديد ما إذا كان مفتوحاً بشكل موثوق.'},
-        }[state][lang]
-        text = body + (tail if state in ('open', 'closed') else '')
+        tail, body = DOOR_TAIL[lang], DOOR_TEXT[state][lang]
+        text = body + (tail if state in ('open', 'partially open', 'closed') else '')
     return {'text': text, 'spoken_text': text, 'speech_lang': lang, 'text_direction': 'rtl' if lang == 'ar' else 'auto',
-            'door_state': state if state in ('open', 'closed') else 'unknown', 'door_evidence': why, 'door_metrics': metrics,
+            'door_state': state if state in ('open', 'partially open', 'closed') else 'unknown', 'door_evidence': why, 'door_metrics': metrics,
             'engine': 'YOLO-World + Depth Anything V2 (door geometry)' if metrics else 'door state unavailable',
             'uncertain': True,
             'notice': 'Estimated from depth geometry, not from the detector label alone. A door can look open or closed in depth and still be locked, glass or partly open.'}

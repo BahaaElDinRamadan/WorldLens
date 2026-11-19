@@ -7,7 +7,7 @@ import pymysql
 
 
 _TEST_SCHEMA_PATTERN = re.compile(r'^worldlens_test(?:_[a-z0-9_]+)?$')
-_APP_TABLES = frozenset({'frames', 'questions'})
+_APP_TABLES = frozenset({'frames', 'questions', 'paired_devices'})
 _LOCK_NAME = 'worldlens_test_schema'
 
 
@@ -23,6 +23,7 @@ def isolated_database(settings):
         raise RuntimeError('MYSQL_TEST_DATABASE must differ from the application database.')
 
     original = settings.mysql_database
+    original_user, original_password = settings.mysql_user, settings.mysql_password
     test_user = os.getenv('MYSQL_TEST_USER', settings.mysql_user)
     test_password = os.getenv('MYSQL_TEST_PASSWORD', settings.mysql_password)
     try:
@@ -60,7 +61,10 @@ def isolated_database(settings):
             for table in existing:
                 cursor.execute(f'DELETE FROM `{table}`')
         conn.commit()
+        # The app under test must use the least-privilege test account, not the production one.
         settings.mysql_database = schema
+        settings.mysql_user = test_user
+        settings.mysql_password = test_password
         try:
             yield
         finally:
@@ -78,6 +82,7 @@ def isolated_database(settings):
             conn.commit()
     finally:
         settings.mysql_database = original
+        settings.mysql_user, settings.mysql_password = original_user, original_password
         try:
             with conn.cursor() as cursor:
                 cursor.execute('SELECT RELEASE_LOCK(%s)', (_LOCK_NAME,))

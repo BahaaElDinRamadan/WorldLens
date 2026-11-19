@@ -7,6 +7,8 @@ from contextlib import asynccontextmanager, suppress
 import io
 import logging
 from pathlib import Path
+import json
+import os
 import secrets
 import time
 import uuid
@@ -27,11 +29,12 @@ from .config import ROOT, Settings
 from .database import Database
 from .analysis import Analyzer
 from .obstacles import HAZARD_PRIORITY
-from .depth import DepthEstimator, wants_distance, select_objects, distance_reply, CENTER_Q, wants_door_state, door_reply, DOOR_LABELS
+from .depth import DepthEstimator, wants_distance, select_objects, distance_reply, CENTER_Q, wants_door_state, door_reply, DOOR_LABELS, DOOR_CHECK_PROMPT, combine_door, door_state_reply
 from .privacy import get_privacy, PrivacyError, ProtectedImage
-from .assistant import Assistant, SAFETY_Q, IDENTITY_Q, UNCERTAIN, policy_reply, wants_text
+from .assistant import Assistant, SAFETY_Q, IDENTITY_Q, UNCERTAIN, policy_reply, wants_text, _request_vision as request_vision
 from . import imaging, retrieval, guidance
 from .obstacles import ObstacleTracker, spatialize
+from .accounts import Accounts, Principal, Advertiser, pairing_payload, qr_svg, normalize_code
 
 log = logging.getLogger('worldlens')
 DEVICE_PATTERN = r'^[A-Za-z0-9_-]{1,64}$'
@@ -40,6 +43,10 @@ LIVE_DETECTION_MAX_AGE_SECONDS = 3
 DEPTH_HISTORY = 6
 BUILD = '2026-11-14-r3'  # reported in every answer so a stale server process is obvious
 Image.MAX_IMAGE_PIXELS = 16_000_000
+
+
+def service_port():
+    return int(os.getenv('WORLDLENS_PORT', '8000'))
 
 class MemoryImageParser(MultiPartParser):
     # The bounded request is smaller than the spool threshold: no raw image spills to disk.
@@ -91,6 +98,37 @@ class Question(BaseModel):
 class Login(BaseModel):
     code: str = Field(max_length=256)
 
+class Pair(BaseModel):
+    code: str = Field(min_length=4, max_length=32)
+    device: str = Field(pattern=DEVICE_PATTERN)
+    name: str = Field(default='', max_length=80)
+    platform: str = Field(default='android', max_length=32)
+
+class PairingRequest(BaseModel):
+    name: str = Field(default='', max_length=80)
+
+class Rename(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+
+class AdminMessage(BaseModel):
+    text: str = Field(min_length=1, max_length=300)
+    lang: Literal['en','fr','ar'] = 'en'
+
+class Heartbeat(BaseModel):
+    battery: int | None = Field(default=None, ge=0, le=100)
+    charging: bool | None = None
+    lat: float | None = Field(default=None, ge=-90, le=90)
+    lon: float | None = Field(default=None, ge=-180, le=180)
+    acc: float | None = Field(default=None, ge=0, le=100_000)
+    fix_age: float = Field(default=0, ge=0, le=600)
+    network: str = Field(default='', max_length=16)
+
+class Sos(BaseModel):
+    lat: float | None = Field(default=None, ge=-90, le=90)
+    lon: float | None = Field(default=None, ge=-180, le=180)
+    acc: float | None = Field(default=None, ge=0, le=100_000)
+    fix_age: float = Field(default=0, ge=0, le=600)
+
 @asynccontextmanager
 async def _conditional_lock(lock, enabled):
     if enabled:
@@ -133,7 +171,18 @@ class Service:
         self.ask_lock = asyncio.Lock()
         self.ready = False
         self.login_attempts = {}
+        self.pair_attempts = {}
         self.sessions = {}
+        self.accounts = Accounts(self.db)
+        self.outbox = {}  # device -> admin messages waiting to be spoken on the phone
+
+    def set_location(self, device, lat, lon, acc, fix_age):
+        if lat is None or lon is None:
+            return
+        # Kept in memory only (never written to MySQL) and expired with the retention window.
+        self.status(device)['location'] = {'lat': round(lat, 6), 'lon': round(lon, 6),
+                                           'accuracy': None if acc is None else round(acc, 1),
+                                           'fix_ts': time.time()-fix_age}
 
     def status(self, device):
         return self.devices.setdefault(device, {'state':'idle','received':0,'saved':0,'dropped':0,'last_seen':0,'quality':'waiting','analysis_ms':None})
@@ -317,6 +366,25 @@ class Service:
         if generation != self.generation.get(data.device, 0) or current_state.get('state') not in ('live', 'connected'):
             measurement = {'error': 'camera session changed'}
         reply = door_reply(data.question, measurement, data.lang)
+        # Depth alone is decisive only for a real opening (space far behind the door). Wardrobe and cupboard
+        # doors, a leaf ajar, or a flat leaf beside an opening need the image itself: ask the vision model.
+        if reply['door_state'] not in ('open', 'partially open') and self.settings.vlm_base and self.settings.vlm_model:
+            def jpeg(image):
+                out = io.BytesIO()
+                image.save(out, 'JPEG', quality=85)
+                return out.getvalue()
+            observed = None
+            try:
+                evidence = {'ts': frame['ts'], 'objects': frame['objects'], '_image_bytes': await asyncio.to_thread(jpeg, frame['image'])}
+                observed = await asyncio.to_thread(request_vision, self.settings, data.question, [evidence], DOOR_CHECK_PROMPT, 200)
+            except Exception:
+                log.warning('Door image check failed', exc_info=True)
+            depth_state = {'unknown': 'uncertain'}.get(reply['door_state'], reply['door_state'])
+            state, why = combine_door(depth_state, observed if isinstance(observed, dict) else None)
+            if state != 'uncertain' or observed:
+                reply = door_state_reply(state, f"{why}; depth: {reply['door_evidence']}", reply['door_metrics'], data.lang,
+                                         'YOLO-World + Gemma image check + depth geometry',
+                                         'Judged from the camera image and depth. Doors can be glass, locked or partly open.')
         log.info('Door state: device=%s state=%s evidence=%s metrics=%s', data.device, reply['door_state'], reply['door_evidence'], reply['door_metrics'])
         return reply, generation
 
@@ -454,6 +522,10 @@ class Service:
             for device, value in list(self.shared_latest.items()):
                 if now-value[1]>15:
                     self.shared_latest.pop(device, None)
+            for st in self.devices.values():
+                fix = st.get('location')
+                if fix and now-fix['fix_ts'] > self.settings.keep_minutes*60:
+                    st.pop('location', None)
             for key, expires in list(self.sessions.items()):
                 if expires<now:
                     self.sessions.pop(key,None)
@@ -585,7 +657,11 @@ def create_app(settings=None):
         depth_warmup = asyncio.create_task(asyncio.to_thread(service.depth.warmup))
         speech_warmup = asyncio.create_task(asyncio.to_thread(warm_speech))
         vision_warmup = asyncio.create_task(asyncio.to_thread(warm_vision, service.assistant))
+        advertiser = Advertiser(service_port(), os.getenv('WORLDLENS_CERT', ''))
+        if os.getenv('WORLDLENS_MDNS') == '1':
+            await advertiser.start()
         yield
+        await advertiser.stop()
         await asyncio.gather(*(service.stop_peer(d) for d in list(service.peers)))
         for task in list(service.receive_tasks):
             task.cancel()
@@ -616,17 +692,65 @@ def create_app(settings=None):
         response.headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
         return response
 
-    def auth(request: Request):
-        cookie = request.cookies.get('worldlens','')
-        if service.sessions.get(cookie,0)<time.time():
-            raise HTTPException(401,'Enter the access code shown in the server terminal.')
+    def admin_session(request: Request):
+        return service.sessions.get(request.cookies.get('worldlens',''),0) >= time.time()
+
+    def bearer(request: Request):
+        header = request.headers.get('authorization', '')
+        if header[:7].lower() == 'bearer ':
+            return header[7:].strip()
+        return request.cookies.get('worldlens_device', '')
+
+    async def auth(request: Request) -> Principal:
+        """Admin (dashboard session cookie) or one paired device (bearer token)."""
+        if admin_session(request):
+            return Principal('admin')
+        token = bearer(request)
+        if token and len(token) <= 128:
+            device = await asyncio.to_thread(service.accounts.device_for, token)
+            if device:
+                return Principal('device', device)
+            raise HTTPException(401, 'This phone was removed or its pairing expired. Pair it again from the dashboard.')
+        raise HTTPException(401,'Enter the access code shown in the server terminal.')
+
+    def require_admin(who: Principal = Depends(auth)):
+        if not who.admin:
+            raise HTTPException(403, 'Only the administrator can do this.')
+        return who
+
+    def own(who: Principal, device: str):
+        if not who.admin and who.device != device:
+            raise HTTPException(403, 'A phone can only access its own camera, questions and history.')
+
+    def limited(store, request, limit=10):
+        host = request.client.host if request.client else 'unknown'
+        attempts = [t for t in store.get(host,[]) if t>time.time()-60]
+        if len(attempts)>=limit:
+            raise HTTPException(429,'Too many attempts. Wait one minute.')
+        return host, attempts
+
+    @app.get('/api/ping')
+    async def ping():
+        # Unauthenticated, reveals nothing: lets a phone confirm it reached a WorldLens server.
+        return {'app': 'worldlens', 'build': BUILD}
+
+    @app.post('/api/pair')
+    async def pair(data: Pair, request: Request):
+        host, attempts = limited(service.pair_attempts, request)
+        try:
+            result = await asyncio.to_thread(service.accounts.redeem, data.code, data.device, data.name, data.platform)
+        except Exception as exc:
+            log.exception('Pairing failed')
+            raise HTTPException(503, 'Pairing could not be saved. Check the database.') from exc
+        if not result:
+            service.pair_attempts[host] = attempts+[time.time()]
+            raise HTTPException(401, 'This pairing code is wrong or expired. Create a new one on the dashboard.')
+        token, name = result
+        return {'token': token, 'device': data.device, 'name': name}
 
     @app.post('/api/login')
     async def login(data: Login, request: Request, response: Response):
-        host = request.client.host if request.client else 'unknown'
-        attempts = [t for t in service.login_attempts.get(host,[]) if t>time.time()-60]
-        if len(attempts)>=10:
-            raise HTTPException(429,'Too many attempts. Wait one minute.')
+        host, attempts = limited(service.login_attempts, request)
         if not secrets.compare_digest(data.code,service.settings.token):
             service.login_attempts[host] = attempts+[time.time()]
             raise HTTPException(401,'Incorrect access code.')
@@ -715,7 +839,7 @@ def create_app(settings=None):
         return {'ok':True}
 
     @api.get('/status')
-    async def status():
+    async def status(who: Principal = Depends(auth)):
         now = time.time()
         active_devices = sum(
             st.get('state') in ('live', 'connected')
@@ -732,10 +856,11 @@ def create_app(settings=None):
                     'active_devices': active_devices,
                     'device_limit': MAX_ACTIVE_DEVICES,
                 },
-                'devices':{k:dict(v) for k,v in service.devices.items()}}
+                'devices':{k:dict(v) for k,v in service.devices.items() if who.admin or k == who.device}}
 
     @api.get('/devices/{device}/assistance')
-    async def assistance(device: str, lang: Literal['en','fr','ar']='en'):
+    async def assistance(device: str, lang: Literal['en','fr','ar']='en', who: Principal = Depends(auth)):
+        own(who, device)
         st = service.devices.get(device, {})
         now = time.time()
         if st.get('state') not in ('live', 'connected') or now-st.get('last_seen', 0) > 5:
@@ -768,11 +893,12 @@ def create_app(settings=None):
         return {'state':'active', 'event':None, 'visible':visible}
 
     @api.get('/devices/{device}/depth-probe')
-    async def depth_probe(device: str, label: str = Query(default='chair', max_length=40)):
+    async def depth_probe(device: str, label: str = Query(default='chair', max_length=40), who: Principal = Depends(auth)):
         """Measure `label` in the newest fresh frame and return every number needed to judge the result.
 
         For calibration with a tape measure (scripts/probe_distance.py). Stores nothing, returns no image.
         """
+        own(who, device)
         data = SimpleNamespace(device=device, question=f'how far is the {label}', since=None, until=None, mode='live')
         generation = service.generation.get(device, 0)
         now = time.time()
@@ -790,26 +916,27 @@ def create_app(settings=None):
                             for o in measurement.get('objects', [])]}
 
     @api.get('/diagnostics')
-    async def diagnostics():
+    async def diagnostics(who: Principal = Depends(auth)):
         from . import speech
         return {'build': BUILD, 'depth': service.depth.status, 'depth_scale': service.settings.depth_scale,
                 'speech_model_loaded': speech.get_speech_model.cache_info().currsize > 0,
                 'image_model_slow': service.assistant._vision_slow(), 'detector': service.analyzer.status.get('objects'),
-                'devices': {k: {f: v.get(f) for f in ('state', 'quality', 'analysis_ms', 'received', 'dropped')} for k, v in service.devices.items()}}
+                'devices': {k: {f: v.get(f) for f in ('state', 'quality', 'analysis_ms', 'received', 'dropped')} for k, v in service.devices.items() if who.admin or k == who.device}}
 
     @api.get('/config')
     async def config():
         return {'iceServers':service.settings.ice_servers,'retention_minutes':service.settings.keep_minutes}
 
     @api.get('/devices')
-    async def devices():
+    async def devices(who: Principal = Depends(auth)):
         records = {d['device']:d for d in await asyncio.to_thread(service.db.devices)}
         for device,st in service.devices.items():
             records.setdefault(device,{'device':device,'frames':0,'last_frame':0}).update(st)
-        return list(records.values())
+        return [r for r in records.values() if who.admin or r['device'] == who.device]
 
     @api.post('/usb/start')
-    async def usb_start(device: str = Query(pattern=DEVICE_PATTERN)):
+    async def usb_start(device: str = Query(pattern=DEVICE_PATTERN), who: Principal = Depends(auth)):
+        own(who, device)
         if len(service.peers) + len(service.usb_sessions) >= MAX_ACTIVE_DEVICES and device not in service.peers and device not in service.usb_sessions:
             raise HTTPException(429, f'Demo limit: {MAX_ACTIVE_DEVICES} devices.')
         await service.stop_peer(device)
@@ -819,14 +946,19 @@ def create_app(settings=None):
         return {'session': session}
 
     @api.post('/usb/stop')
-    async def usb_stop(device: str = Query(pattern=DEVICE_PATTERN), session: str = Query(pattern=r'^[a-f0-9]{32}$')):
+    async def usb_stop(device: str = Query(pattern=DEVICE_PATTERN), session: str = Query(pattern=r'^[a-f0-9]{32}$'), who: Principal = Depends(auth)):
+        own(who, device)
         if service.usb_sessions.get(device) == session:
             await service.stop_peer(device)
         return {'ok': True}
 
     @api.post('/usb/frame')
     async def usb_frame(request: Request, device: str = Query(pattern=DEVICE_PATTERN),
-                        session: str = Query(pattern=r'^[a-f0-9]{32}$'), rotation: int = 0, heading: float | None = Query(default=None, ge=-180, le=180)):
+                        session: str = Query(pattern=r'^[a-f0-9]{32}$'), rotation: int = 0, heading: float | None = Query(default=None, ge=-180, le=180),
+                        lat: float | None = Query(default=None, ge=-90, le=90), lon: float | None = Query(default=None, ge=-180, le=180),
+                        acc: float | None = Query(default=None, ge=0, le=100_000), fix_age: float = Query(default=0, ge=0, le=600),
+                        battery: int | None = Query(default=None, ge=0, le=100), who: Principal = Depends(auth)):
+        own(who, device)
         if service.usb_sessions.get(device) != session:
             raise HTTPException(409, 'Camera session ended. Reconnect the camera.')
         if rotation not in (0, 90, 180, 270):
@@ -859,6 +991,9 @@ def create_app(settings=None):
         st = service.status(device)
         st.update(state='live', last_seen=now, received=st['received']+1)
         st['heading'] = heading
+        service.set_location(device, lat, lon, acc, fix_age)
+        if battery is not None:
+            st['battery'] = battery
         service.latest[device] = jpeg, now
         if now-st['sampled_at'] >= 1:
             st['sampled_at'] = now
@@ -866,7 +1001,8 @@ def create_app(settings=None):
         return {'received': st['received'], 'saved': st['saved']}
 
     @api.post('/rtc/offer')
-    async def offer(data: Offer):
+    async def offer(data: Offer, who: Principal = Depends(auth)):
+        own(who, data.device)
         if len(service.peers)+len(service.usb_sessions)>=MAX_ACTIVE_DEVICES and data.device not in service.peers and data.device not in service.usb_sessions:
             raise HTTPException(429,f'Demo limit: {MAX_ACTIVE_DEVICES} devices.')
         await service.stop_peer(data.device)
@@ -906,24 +1042,37 @@ def create_app(settings=None):
         return {'sdp':pc.localDescription.sdp,'type':pc.localDescription.type}
 
     @api.post('/devices/{device}/stop')
-    async def stop(device: str):
+    async def stop(device: str, who: Principal = Depends(auth)):
+        own(who, device)
         await service.stop_peer(device)
         return {'ok':True}
 
     @api.get('/devices/{device}/preview')
-    async def preview(device: str, request: Request):
+    async def preview(device: str, request: Request, who: Principal = Depends(auth)):
+        own(who, device)
         pair = service.shared_latest.get(device)
         if not pair or time.time()-pair[1] > 5:
             raise HTTPException(503, 'No current face-filtered image is available.')
         async def stream():
-            last = 0
+            last, checked, fresh_at = 0, 0, time.time()
             while not await request.is_disconnected():
-                # Stop when auth expires or the stream disappears.
-                if service.sessions.get(request.cookies.get('worldlens',''),0)<time.time():
-                    return
+                now = time.time()
+                # Stop when auth expires or the device is removed (checked every 2 s, not every frame).
+                if now - checked >= 2:
+                    checked = now
+                    if who.admin and not admin_session(request):
+                        return
+                    if not who.admin and await asyncio.to_thread(service.accounts.device_for, bearer(request)) != device:
+                        return
                 pair = service.shared_latest.get(device)
-                if not pair or time.time()-pair[1]>5:
-                    return
+                if not pair or now-pair[1]>5:
+                    # Short gaps (reconnecting phone, locked screen) keep the stream open so the dashboard
+                    # resumes by itself; only a camera gone for a minute ends it.
+                    if now - fresh_at > 60:
+                        return
+                    await asyncio.sleep(.5)
+                    continue
+                fresh_at = now
                 if pair[1]!=last:
                     last = pair[1]
                     yield b'--frame\r\nContent-Type: image/jpeg\r\n\r\n'+pair[0]+b'\r\n'
@@ -931,7 +1080,8 @@ def create_app(settings=None):
         return StreamingResponse(stream(),media_type='multipart/x-mixed-replace; boundary=frame')
 
     @api.get('/frames')
-    async def frames(device: str = Query(pattern=DEVICE_PATTERN), since: float | None=None, until: float | None=None, q: str=Query(default='',max_length=1000), limit: int=Query(default=40,ge=1,le=100)):
+    async def frames(device: str = Query(pattern=DEVICE_PATTERN), since: float | None=None, until: float | None=None, q: str=Query(default='',max_length=1000), limit: int=Query(default=40,ge=1,le=100), who: Principal = Depends(auth)):
+        own(who, device)
         cutoff = time.time()-service.settings.keep_minutes*60
         if q:
             rows = await asyncio.to_thread(retrieval.retrieve,service.db,service.analyzer,device,q,'search',service.settings.keep_minutes,since,until,limit)
@@ -940,10 +1090,11 @@ def create_app(settings=None):
         return [public_frame(f) for f in rows]
 
     @api.get('/frames/{frame_id}/image')
-    async def frame_image(frame_id: str):
+    async def frame_image(frame_id: str, who: Principal = Depends(auth)):
         f = await asyncio.to_thread(service.db.frame,frame_id)
         if not f or f['ts']<time.time()-service.settings.keep_minutes*60:
             raise HTTPException(404,'Frame expired or deleted.')
+        own(who, f.get('device', ''))
         try:
             protected = await asyncio.to_thread(service.privacy.protect_bytes, Path(f['path']).read_bytes())
         except (PrivacyError, OSError) as exc:
@@ -951,11 +1102,13 @@ def create_app(settings=None):
         return Response(protected.jpeg, media_type='image/jpeg')
 
     @api.get('/questions')
-    async def questions(device: str = Query(pattern=DEVICE_PATTERN)):
+    async def questions(device: str = Query(pattern=DEVICE_PATTERN), who: Principal = Depends(auth)):
+        own(who, device)
         return [q for q in await asyncio.to_thread(service.db.questions,device) if q['ts']>=time.time()-service.settings.keep_minutes*60]
 
     @api.post('/ask')
-    async def ask(data: Question):
+    async def ask(data: Question, who: Principal = Depends(auth)):
+        own(who, data.device)
         if not data.question.strip():
             raise HTTPException(422,'Write or speak a question.')
         if data.since is not None and data.until is not None and data.since>data.until:
@@ -1139,7 +1292,7 @@ def create_app(settings=None):
             return result
 
     @api.post('/import')
-    async def import_image(request: Request, device: str=Query(default='dataset',pattern=DEVICE_PATTERN)):
+    async def import_image(request: Request, device: str=Query(default='dataset',pattern=DEVICE_PATTERN), who: Principal = Depends(require_admin)):
         if not service.ready:
             raise HTTPException(503,'Models are still loading.')
         raw = await read_image_upload(request)
@@ -1165,7 +1318,8 @@ def create_app(settings=None):
         return public_frame(result)
 
     @api.delete('/devices/{device}/history')
-    async def clear_history(device: str):
+    async def clear_history(device: str, who: Principal = Depends(auth)):
+        own(who, device)
         await service.stop_peer(device)
         async with service.work_lock:
             service.generation[device] = service.generation.get(device,0)+1
@@ -1174,6 +1328,121 @@ def create_app(settings=None):
             service.saved_at.pop(device,None)
         return {'ok':True}
 
+    # Phone -> server: presence, battery, location; server -> phone: admin messages to speak.
+    @api.post('/devices/{device}/heartbeat')
+    async def heartbeat(device: str, data: Heartbeat, who: Principal = Depends(auth)):
+        own(who, device)
+        now = time.time()
+        st = service.status(device)
+        st['heartbeat'] = now
+        if data.battery is not None:
+            st['battery'] = data.battery
+        if data.charging is not None:
+            st['charging'] = data.charging
+        if data.network:
+            st['network'] = data.network
+        service.set_location(device, data.lat, data.lon, data.acc, data.fix_age)
+        if not who.admin:
+            await asyncio.to_thread(service.accounts.touch, device)
+        messages = service.outbox.pop(device, [])
+        return {'messages': messages, 'sos_active': 'sos' in st}
+
+    @api.post('/devices/{device}/sos')
+    async def sos(device: str, data: Sos, who: Principal = Depends(auth)):
+        own(who, device)
+        service.set_location(device, data.lat, data.lon, data.acc, data.fix_age)
+        st = service.status(device)
+        st['sos'] = {'ts': time.time(), 'location': st.get('location')}
+        log.warning('SOS from device %s', device)
+        return {'ok': True}
+
+    @api.delete('/devices/{device}/sos')
+    async def cancel_sos(device: str, who: Principal = Depends(auth)):
+        own(who, device)
+        service.status(device).pop('sos', None)
+        return {'ok': True}
+
+    # Admin only -------------------------------------------------------------------------------------
+    admin = APIRouter(prefix='/admin', dependencies=[Depends(require_admin)])
+
+    @admin.post('/pairings')
+    async def create_pairing(data: PairingRequest):
+        code, expires = service.accounts.new_pairing(data.name)
+        cert = os.getenv('WORLDLENS_CERT', '')
+        payload = json.loads(pairing_payload(code, service_port(), cert))
+        return {'code': f'{code[:4]}-{code[4:]}', 'expires': expires, 'urls': payload['urls'],
+                'pinned': bool(payload['fp']), 'qr': f'/api/admin/pairings/{code}/qr.svg'}
+
+    @admin.get('/pairings/{code}/qr.svg')
+    async def pairing_qr(code: str):
+        code = normalize_code(code)
+        pairing = service.accounts.pairings.get(code)
+        if not pairing or pairing['expires'] < time.time():
+            raise HTTPException(404, 'Pairing code expired.')
+        svg = await asyncio.to_thread(qr_svg, pairing_payload(code, service_port(), os.getenv('WORLDLENS_CERT', '')))
+        return Response(svg, media_type='image/svg+xml')
+
+    @admin.get('/users')
+    async def users():
+        now = time.time()
+        paired = {d['device']: d for d in await asyncio.to_thread(service.db.paired_devices)}
+        counts = {d['device']: d for d in await asyncio.to_thread(service.db.devices)}
+        ids = (set(paired) | {d for d in service.devices if d != 'dataset'}) - {'dataset'}
+        result = []
+        for device in ids:
+            st = service.devices.get(device, {})
+            record = paired.get(device, {})
+            camera_live = st.get('state') == 'live' and now - st.get('last_seen', 0) < 5
+            online = camera_live or now - st.get('heartbeat', 0) < 15
+            last = await asyncio.to_thread(service.db.last_question, device)
+            if last and last['ts'] < now - service.settings.keep_minutes*60:
+                last = None
+            result.append({
+                'device': device, 'name': record.get('name') or device, 'paired': device in paired,
+                'platform': record.get('platform', 'browser' if device not in paired else ''),
+                'paired_at': record.get('created'), 'last_seen': max(record.get('last_seen') or 0, st.get('last_seen', 0), st.get('heartbeat', 0)) or None,
+                'online': online, 'camera_live': camera_live, 'battery': st.get('battery'), 'charging': st.get('charging'),
+                'network': st.get('network'), 'location': st.get('location'), 'sos': st.get('sos'),
+                'frames': counts.get(device, {}).get('frames', 0), 'received': st.get('received', 0),
+                'quality': st.get('quality'), 'privacy': st.get('privacy'),
+                'detections': st.get('detections', []) if camera_live else [],
+                'last_question': last, 'pending_messages': len(service.outbox.get(device, [])),
+            })
+        result.sort(key=lambda u: (not u['sos'], not u['online'], u['name'].lower()))
+        return result
+
+    @admin.patch('/users/{device}')
+    async def rename_user(device: str, data: Rename):
+        if not await asyncio.to_thread(service.db.rename_device, device, data.name.strip()):
+            raise HTTPException(404, 'This phone is not paired.')
+        return {'ok': True}
+
+    @admin.delete('/users/{device}')
+    async def remove_user(device: str):
+        removed = await asyncio.to_thread(service.accounts.revoke, device)
+        await service.stop_peer(device)
+        service.outbox.pop(device, None)
+        service.status(device).pop('sos', None)
+        if not removed:
+            raise HTTPException(404, 'This phone is not paired.')
+        return {'ok': True}
+
+    @admin.post('/users/{device}/message')
+    async def message_user(device: str, data: AdminMessage):
+        queue = service.outbox.setdefault(device, [])
+        if len(queue) >= 5:
+            raise HTTPException(429, 'The phone has not collected the previous messages yet.')
+        queue.append({'id': uuid.uuid4().hex[:12], 'text': data.text.strip(), 'lang': data.lang, 'ts': time.time()})
+        return {'ok': True, 'queued': len(queue)}
+
+    @admin.post('/users/{device}/sos/ack')
+    async def acknowledge_sos(device: str):
+        service.status(device).pop('sos', None)
+        service.outbox.setdefault(device, []).append({'id': uuid.uuid4().hex[:12], 'ts': time.time(), 'lang': 'auto',
+                                                      'kind': 'sos_ack', 'text': ''})
+        return {'ok': True}
+
+    api.include_router(admin)
     app.include_router(api)
     app.mount('/assets',StaticFiles(directory=ROOT/'client'),name='assets')
 

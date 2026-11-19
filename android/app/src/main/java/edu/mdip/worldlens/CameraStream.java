@@ -20,7 +20,7 @@ final class CameraStream implements AutoCloseable {
         this.status = status;
     }
 
-    void start(Api api, String device) throws Exception {
+    void start(Api api, String device, CameraPreview.Link link, LocationTracker location) throws Exception {
         PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context).createInitializationOptions());
         egl = EglBase.create();
         factory = PeerConnectionFactory.builder()
@@ -37,11 +37,16 @@ final class CameraStream implements AutoCloseable {
         camera.initialize(helper, context, source.getCapturerObserver());
         camera.startCapture(640, 480, 15);
         track = factory.createVideoTrack("camera", source);
-        preview = new CameraPreview(context, api, device, status, cameras.isBackFacing(selected));
+        preview = new CameraPreview(context, api, device, link, location, cameras.isBackFacing(selected));
         track.addSink(preview);
     }
 
-    public void close() {
+    /** For the optional on-screen preview (a SurfaceViewRenderer). */
+    EglBase.Context eglContext() { return egl == null ? null : egl.getEglBaseContext(); }
+    synchronized void attach(VideoSink sink) { if (track != null) track.addSink(sink); }
+    synchronized void detach(VideoSink sink) { if (track != null) track.removeSink(sink); }
+
+    public synchronized void close() {
         if (preview != null) { track.removeSink(preview); preview.close(); }
         if (camera != null) {
             try { camera.stopCapture(); } catch (InterruptedException ex) { Thread.currentThread().interrupt(); }

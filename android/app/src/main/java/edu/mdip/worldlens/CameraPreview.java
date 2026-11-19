@@ -17,18 +17,29 @@ import java.nio.ByteBuffer;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Consumer;
 
-/** Send sampled preview frames on the same authenticated connection as the API. */
+/**
+ * Sends sampled camera frames to the server and heals the connection by itself:
+ * the camera session is (re)opened lazily, a session the server ended (HTTP 409) is reopened, and after
+ * network errors uploads pause with growing back-off while {@link Api#locate} looks for the laptop again
+ * (another address, or its new IP on Wi-Fi). The camera keeps running the whole time.
+ */
 final class CameraPreview implements VideoSink, SensorEventListener, AutoCloseable {
+    interface Link {
+        void connected(int received, int saved);
+        void reconnecting(String reason);
+        void revoked(String reason);
+    }
+
     private final Api api;
-    private final String route;
-    private final String stopRoute;
-    private final Consumer<String> status;
+    private final String device;
+    private final Link link;
+    private final LocationTracker location;
     private final ExecutorService sender = Executors.newSingleThreadExecutor();
     private final AtomicBoolean busy = new AtomicBoolean();
-    private long lastFrame;
-    private long lastStatus;
+    private long lastFrame, lastStatus, retryAt;
+    private int failures;
+    private volatile String session;
     private boolean closed;
     private final SensorManager sensors;
     private double heading;
@@ -47,26 +58,34 @@ final class CameraPreview implements VideoSink, SensorEventListener, AutoCloseab
     }
     @Override public void onAccuracyChanged(Sensor sensor, int accuracy) {}
 
-
-    CameraPreview(Context context, Api api, String device, Consumer<String> status, boolean rearCamera) throws Exception {
+    CameraPreview(Context context, Api api, String device, Link link, LocationTracker location, boolean rearCamera) {
         this.api = api;
-        this.status = status;
-        String session = api.request("usb/start?device=" + device, new JSONObject()).getString("session");
-        String query = "?device=" + device + "&session=" + session;
-        route = "usb/frame" + query + "&rotation=";
-        stopRoute = "usb/stop" + query;
+        this.device = device;
+        this.link = link;
+        this.location = location;
         sensors = (SensorManager) context.getSystemService(Context.SENSOR_SERVICE);
         Sensor rotation = sensors.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR);
         if (rotation == null) rotation = sensors.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
         if (rearCamera && rotation != null) sensors.registerListener(this, rotation, SensorManager.SENSOR_DELAY_GAME);
+        sender.execute(this::openSession);
+    }
+
+    /** Runs on the sender thread. */
+    private void openSession() {
+        try {
+            session = api.request("usb/start?device=" + device, new JSONObject()).getString("session");
+            failures = 0;
+        } catch (Exception ex) {
+            failed(ex);
+        }
     }
 
     @Override public synchronized void onFrame(VideoFrame frame) {
         long now = SystemClock.elapsedRealtime();
-        if (closed || now - lastFrame < 250 || !busy.compareAndSet(false, true)) return;
+        if (closed || now < retryAt || now - lastFrame < 250 || !busy.compareAndSet(false, true)) return;
         lastFrame = now;
-        String pose = headingTime != 0 && SystemClock.elapsedRealtimeNanos()-headingTime < 250_000_000L
-                ? "&heading=" + heading : "";
+        String pose = (headingTime != 0 && SystemClock.elapsedRealtimeNanos()-headingTime < 250_000_000L
+                ? "&heading=" + heading : "") + location.query();
         frame.retain();
         sender.execute(() -> {
             try {
@@ -74,16 +93,41 @@ final class CameraPreview implements VideoSink, SensorEventListener, AutoCloseab
                 int rotation = frame.getRotation();
                 try { data = jpeg(frame); }
                 finally { frame.release(); }
-                JSONObject ack = api.send(route + rotation + pose, data, "image/jpeg");
-                if (now - lastStatus >= 3000) {
-                    status.accept("Camera live · " + ack.getInt("received") + " received · "
-                            + ack.getInt("saved") + " saved");
+                if (session == null) openSession();
+                String current = session;
+                if (current == null) return;
+                JSONObject ack = api.send("usb/frame?device=" + device + "&session=" + current + "&rotation=" + rotation + pose,
+                        data, "image/jpeg");
+                boolean recovered = failures > 0;
+                failures = 0;
+                if (recovered || now - lastStatus >= 3000) {
+                    link.connected(ack.getInt("received"), ack.getInt("saved"));
                     lastStatus = now;
                 }
             } catch (Exception ex) {
-                status.accept("Camera upload failed: " + ex.getLocalizedMessage());
+                failed(ex);
             } finally { busy.set(false); }
         });
+    }
+
+    /** Sender thread: decide how to recover from one failed request. */
+    private void failed(Exception ex) {
+        int code = ex instanceof Api.HttpException ? ((Api.HttpException) ex).code : 0;
+        if (code == 401 || code == 403) {
+            session = null;
+            synchronized (this) { closed = true; }
+            link.revoked(((Api.HttpException) ex).detail);
+            return;
+        }
+        if (code == 409) { session = null; return; } // server ended the camera session: reopen on the next frame
+        failures++;
+        long wait = Math.min(15_000L, 1000L << Math.min(4, failures - 1));
+        synchronized (this) { retryAt = SystemClock.elapsedRealtime() + wait; }
+        link.reconnecting(ex.getLocalizedMessage());
+        if (failures >= 2 && code == 0 && api.locate()) {
+            session = null;
+            synchronized (this) { retryAt = 0; }
+        }
     }
 
     private static byte[] jpeg(VideoFrame frame) {
@@ -114,8 +158,10 @@ final class CameraPreview implements VideoSink, SensorEventListener, AutoCloseab
     @Override public synchronized void close() {
         closed = true;
         sensors.unregisterListener(this);
+        String current = session;
         sender.execute(() -> {
-            try { api.request(stopRoute, new JSONObject()); } catch (Exception ignored) {}
+            if (current == null) return;
+            try { api.request("usb/stop?device=" + device + "&session=" + current, new JSONObject()); } catch (Exception ignored) {}
         });
         sender.shutdown();
     }

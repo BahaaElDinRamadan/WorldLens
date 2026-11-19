@@ -27,6 +27,13 @@ class Database:
                 engine VARCHAR(255) NOT NULL, latency_ms DOUBLE NOT NULL, uncertain BOOLEAN NOT NULL,
                 INDEX questions_device_time(device,ts), INDEX questions_time(ts)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin''')
+            # One row per paired phone. Only a SHA-256 of the device token is stored, never the token.
+            cursor.execute('''CREATE TABLE IF NOT EXISTS paired_devices(
+                device VARCHAR(64) PRIMARY KEY, name VARCHAR(80) NOT NULL,
+                token_hash CHAR(64) NOT NULL, platform VARCHAR(32) NOT NULL,
+                created DOUBLE NOT NULL, last_seen DOUBLE NOT NULL,
+                UNIQUE KEY paired_devices_token(token_hash)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin''')
 
     @contextmanager
     def connect(self):
@@ -109,6 +116,45 @@ class Database:
         for row in old:
             Path(row['path']).unlink(missing_ok=True)
         return len(old)
+
+    # Paired devices -----------------------------------------------------------------
+    def save_device(self, device, name, token_hash, platform):
+        now = time.time()
+        with self.connect() as con:
+            con.execute('''INSERT INTO paired_devices(device,name,token_hash,platform,created,last_seen)
+                VALUES(%s,%s,%s,%s,%s,%s) ON DUPLICATE KEY UPDATE
+                name=VALUES(name), token_hash=VALUES(token_hash), platform=VALUES(platform), last_seen=VALUES(last_seen)''',
+                (device, name, token_hash, platform, now, now))
+
+    def device_by_token(self, token_hash):
+        with self.connect() as con:
+            con.execute('SELECT device FROM paired_devices WHERE token_hash=%s', (token_hash,))
+            row = con.fetchone()
+            return row['device'] if row else None
+
+    def paired_devices(self):
+        with self.connect() as con:
+            con.execute('SELECT device,name,platform,created,last_seen FROM paired_devices ORDER BY name,device')
+            return con.fetchall()
+
+    def rename_device(self, device, name):
+        with self.connect() as con:
+            con.execute('UPDATE paired_devices SET name=%s WHERE device=%s', (name, device))
+            return con.rowcount > 0
+
+    def touch_device(self, device, ts):
+        with self.connect() as con:
+            con.execute('UPDATE paired_devices SET last_seen=%s WHERE device=%s', (ts, device))
+
+    def remove_device(self, device):
+        with self.connect() as con:
+            con.execute('DELETE FROM paired_devices WHERE device=%s', (device,))
+            return con.rowcount > 0
+
+    def last_question(self, device):
+        with self.connect() as con:
+            con.execute('SELECT ts,question,answer,lang FROM questions WHERE device=%s ORDER BY ts DESC LIMIT 1', (device,))
+            return con.fetchone()
 
     def clear_device(self, device):
         with self.connect() as con:

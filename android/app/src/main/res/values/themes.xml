@@ -1,0 +1,8 @@
+<resources>
+    <!-- Light theme; colours of the app's own controls are set in MainActivity.Palette. -->
+    <style name="WorldLens" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorPrimary">#005D58</item>
+        <item name="android:colorAccent">#005D58</item>
+        <item name="android:windowBackground">@android:color/white</item>
+    </style>
+</resources>

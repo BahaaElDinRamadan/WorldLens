@@ -1,0 +1,7 @@
+<resources>
+    <style name="WorldLens" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:colorPrimary">#4FD1C5</item>
+        <item name="android:colorAccent">#4FD1C5</item>
+        <item name="android:windowBackground">@android:color/black</item>
+    </style>
+</resources>
