@@ -1,27 +1,4 @@
-"""Evaluate metric-depth accuracy against tape-measured distances. Repeatable; changes nothing in the app.
-
-Two ways to get measurements, one report:
-
-  1. Live phone (exercises the real pipeline: phone camera -> server -> YOLO-World -> Depth Anything):
-         python scripts/probe_distance.py --url https://192.168.1.8:8000 --code ACCESS_CODE --label chair --true 2.0
-     (appends a row to calibration/phone-results.csv each time; repeat at 1, 2, 3 and 5 m, 3 shots each)
-
-  2. Saved photos: put photos in calibration/images/ and list them in calibration/manifest.csv
-         file,label,true_m[,x1,y1,x2,y2]
-         chair-1m-a.jpg,chair,1.0
-         chair-2m-a.jpg,chair,2.0,120,80,360,470      (optional manual box when YOLO misses)
-         python scripts/calibrate_depth.py images
-
-  Report (either source):
-         python scripts/calibrate_depth.py report calibration/phone-results.csv
-
-true_m = tape-measured distance from the phone LENS to the nearest visible face of the object, along the
-direction the camera points, object centred in the frame. The model returns depth along the optical axis
-(z), which equals that distance only for a centred object; the report also shows the radial correction.
-
-Calibration is only SUGGESTED, never applied: set DEPTH_SCALE in .env yourself if (and only if) the report
-shows a consistent bias over enough measurements (>= 12 spread across 1/2/3/5 m).
-"""
+"""Report tape-measured live probes, or evaluate saved photos. Never changes app configuration."""
 import argparse
 import csv
 import json
@@ -33,60 +10,94 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 CAL = ROOT / 'calibration'
-BUCKETS = (1.0, 2.0, 3.0, 5.0)
-FIELDS = ['source', 'label', 'true_m', 'z_server_m', 'p10_m', 'p25_m', 'median_box_m', 'spread_m', 'box_cx_frac', 'confidence', 'frame_age_s', 'note']
+BUCKETS = (1., 2., 3., 5.)
+FIELDS = ['source', 'label', 'true_m', 'z_server_m', 'z_raw_m', 'depth_scale', 'p10_m', 'p25_m',
+          'median_box_m', 'spread_m', 'box_cx_frac', 'confidence', 'frame_age_s', 'frame_age_answer_s',
+          'device', 'generation', 'captured_at', 'image_width', 'image_height', 'note']
+
+
+def positive(value):
+    try:
+        value = float(value)
+        return value if math.isfinite(value) and value > 0 else None
+    except (TypeError, ValueError):
+        return None
 
 
 def radial(z, cx_frac, hfov_deg):
-    """z-depth -> straight-line distance for an object off-centre by cx_frac (0 = centre, +-0.5 = edge)."""
-    angle = math.atan(2 * cx_frac * math.tan(math.radians(hfov_deg) / 2))
-    return z / math.cos(angle)
+    angle = math.atan(2*cx_frac*math.tan(math.radians(hfov_deg)/2))
+    return z/math.cos(angle)
 
 
-def summarize(rows, hfov):
-    out = {'n': len(rows), 'per_distance': {}, 'estimators': {}}
-    estimators = {'server (trimmed median of inset box)': 'z_server_m', 'p25 of box': 'p25_m', 'p10 of box': 'p10_m', 'median of whole box': 'median_box_m'}
-    for name, key in estimators.items():
-        errors = [(float(r[key]) - float(r['true_m']), float(r['true_m'])) for r in rows if r.get(key) not in (None, '')]
-        if not errors:
+def summarize(rows, hfov=65):
+    accepted, seen = [], set()
+    for row in rows:
+        if not positive(row.get('true_m')) or not positive(row.get('z_server_m')):
             continue
-        absolute = [abs(e) for e, _ in errors]
-        percent = [100 * abs(e) / t for e, t in errors]
-        signed = [100 * e / t for e, t in errors]
-        out['estimators'][name] = {'n': len(errors), 'mean_abs_error_m': round(statistics.mean(absolute), 2),
-                                   'mean_abs_pct_error': round(statistics.mean(percent), 1),
-                                   'mean_signed_pct_error(+ = reads too far)': round(statistics.mean(signed), 1),
-                                   'worst_abs_error_m': round(max(absolute), 2)}
-    for bucket in sorted({float(r['true_m']) for r in rows}):
-        sel = [r for r in rows if float(r['true_m']) == bucket and r.get('z_server_m') not in (None, '')]
-        if sel:
-            est = [float(r['z_server_m']) for r in sel]
-            out['per_distance'][bucket] = {'n': len(sel), 'mean_estimate_m': round(statistics.mean(est), 2),
-                                           'abs_error_m': round(abs(statistics.mean(est) - bucket), 2),
-                                           'pct_error': round(100 * abs(statistics.mean(est) - bucket) / bucket, 1),
-                                           'spread_between_shots_m': round(max(est) - min(est), 2)}
-    ratios = [float(r['true_m']) / float(r['z_server_m']) for r in rows if r.get('z_server_m') not in (None, '') and float(r['z_server_m']) > 0]
-    if ratios:
-        out['suggested_scale_median_true_over_estimate'] = round(statistics.median(ratios), 3)
-        out['scale_note'] = ('NOT ENOUGH DATA: do not apply a scale from fewer than 12 measurements spread over 1/2/3/5 m.'
-                             if len(ratios) < 12 else 'Apply only if per-distance bias is consistent (same sign, similar % at all distances); set DEPTH_SCALE in .env.')
-    off = [r for r in rows if r.get('box_cx_frac') not in (None, '') and abs(float(r['box_cx_frac'])) > .15]
+        stamp = row.get('captured_at')
+        identity = (row.get('device'), row.get('generation'), stamp)
+        if stamp not in (None, '') and identity in seen:
+            continue
+        if stamp not in (None, ''):
+            seen.add(identity)
+        accepted.append(row)
+    out = {'n': len(accepted), 'rejected_or_duplicate_rows': len(rows)-len(accepted),
+           'per_distance': {}, 'estimators': {}, 'calibration_ready': False}
+    for name, key in {'server (foreground inset)': 'z_server_m', 'p25 of inset': 'p25_m',
+                      'p10 of inset': 'p10_m', 'median of inset': 'median_box_m'}.items():
+        errors = [(positive(r[key])-float(r['true_m']), float(r['true_m']))
+                  for r in accepted if positive(r.get(key))]
+        if errors:
+            out['estimators'][name] = {
+                'n': len(errors), 'mean_abs_error_m': round(statistics.mean(abs(e) for e,t in errors),3),
+                'mean_abs_pct_error': round(statistics.mean(100*abs(e)/t for e,t in errors),1),
+                'mean_signed_pct_error(+ = reads too far)': round(statistics.mean(100*e/t for e,t in errors),1),
+                'worst_abs_error_m': round(max(abs(e) for e,t in errors),3)}
+    raw_rows = []
+    for row in accepted:
+        raw = positive(row.get('z_raw_m'))
+        scale = positive(row.get('depth_scale'))
+        if raw is None and scale:
+            raw = float(row['z_server_m'])/scale
+        if raw:
+            raw_rows.append((row,raw))
+    counts, bucket_scales = {}, []
+    for bucket in BUCKETS:
+        group = [(r,raw) for r,raw in raw_rows if abs(float(r['true_m'])-bucket) <= .05]
+        counts[str(bucket)] = len(group)
+        if group:
+            estimates = [float(r['z_server_m']) for r,raw in group]
+            bucket_scales.append(statistics.median(float(r['true_m'])/raw for r,raw in group))
+            out['per_distance'][str(bucket)] = {
+                'n': len(group), 'mean_estimate_m': round(statistics.mean(estimates),3),
+                'spread_between_shots_m': round(max(estimates)-min(estimates),3),
+                'suggested_total_scale': round(bucket_scales[-1],4)}
+    out['coverage'] = counts
+    devices = {r.get('device') for r in accepted if r.get('device')}
+    centered = all(abs(float(r.get('box_cx_frac') or 0)) <= .15 for r in accepted)
+    covered = all(n >= 3 for n in counts.values())
+    shot_scales = [float(r['true_m'])/raw for r,raw in raw_rows]
+    consistent = (bool(bucket_scales) and max(bucket_scales)/min(bucket_scales) <= 1.2
+                  and max(shot_scales)/min(shot_scales) <= 1.25)
+    if raw_rows:
+        total = statistics.median(float(r['true_m'])/raw for r,raw in raw_rows)
+        out['candidate_total_depth_scale'] = round(total,4)
+        out['calibration_ready'] = (covered and consistent and centered and len(devices) <= 1
+                                    and len(raw_rows) == len(accepted) and .5 <= total <= 2.)
+        if out['calibration_ready']:
+            out['suggested_scale_median_true_over_estimate'] = round(total,4)
+    out['scale_note'] = (
+        'Suggested TOTAL DEPTH_SCALE, using unscaled depth. Validate on separate measurements before applying.'
+        if out['calibration_ready'] else
+        'Do not apply a scale: require 3 independent centered measurements at each of 1/2/3/5 m, '
+        'known applied scale or raw depth, one camera/lens, consistent per-range bias (within 20%) and individual scales (within 25%), '
+        'and a total scale within 0.5..2.0. Legacy rows with unknown scale cannot calibrate.')
+    off = [r for r in accepted if abs(float(r.get('box_cx_frac') or 0)) > .15]
     if off:
-        gains = [radial(float(r['z_server_m']), float(r['box_cx_frac']), hfov) / float(r['z_server_m']) for r in off]
-        out['off_centre_note'] = f'{len(off)} objects are off-centre; straight-line distance would be {100 * (statistics.mean(gains) - 1):.0f}% larger than the z-depth reported (assuming {hfov:.0f} deg horizontal field of view).'
+        out['off_centre_note'] = (
+            f'{len(off)} off-center readings excluded from scale eligibility. The optional horizontal-only '
+            f'radial diagnostic assumes HFOV={hfov:g} degrees; it is not camera-intrinsic calibration.')
     return out
-
-
-def print_report(rows, hfov):
-    print(f"{'source':<14}{'label':<10}{'true m':>7}{'est m':>7}{'abs err':>9}{'% err':>7}{'p25':>7}{'p10':>7}{'spread':>8}")
-    for r in rows:
-        if r.get('z_server_m') in (None, ''):
-            print(f"{r['source']:<14}{r['label']:<10}{float(r['true_m']):>7.1f}  not measured ({r.get('note', '')})")
-            continue
-        t, e = float(r['true_m']), float(r['z_server_m'])
-        print(f"{r['source']:<14}{r['label']:<10}{t:>7.1f}{e:>7.1f}{abs(e - t):>9.2f}{100 * abs(e - t) / t:>6.0f}%{r.get('p25_m', ''):>7}{r.get('p10_m', ''):>7}{r.get('spread_m', ''):>8}")
-    print()
-    print(json.dumps(summarize([r for r in rows if r.get('z_server_m') not in (None, '')], hfov), indent=2))
 
 
 def read_rows(path):
@@ -94,70 +105,97 @@ def read_rows(path):
         return list(csv.DictReader(handle))
 
 
+def print_report(rows, hfov):
+    print(json.dumps(summarize(rows,hfov),indent=2))
+
+
+def prepare_photo(source, box=None):
+    """Manual coordinates refer to EXIF-oriented original pixels, before resizing."""
+    from PIL import ImageOps
+    from server import imaging
+    image = ImageOps.exif_transpose(source).convert('RGB')
+    width,height = image.size
+    image.thumbnail((960,720))
+    if box is not None:
+        if len(box)!=4 or not all(math.isfinite(float(v)) for v in box):
+            raise ValueError('Invalid manual box')
+        x1,y1,x2,y2 = map(float,box)
+        if not (0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height):
+            raise ValueError('Manual box outside the oriented original image')
+        box = [x1*image.width/width,y1*image.height/height,x2*image.width/width,y2*image.height/height]
+    quality,brightness,signature,reason = imaging.inspect(image)
+    if reason!='accepted':
+        raise ValueError('Photo rejected: '+reason)
+    return imaging.enhance(image,brightness)[0],box
+
+
 def run_images(hfov):
-    from PIL import Image, ImageOps
-    import numpy as np
+    import time
+    from PIL import Image
     from server.config import Settings
     from server.analysis import Analyzer
+    from server.depth import DepthEstimator, reliable_objects, select_objects
     from server.obstacles import spatialize
-    from server.depth import sample_object, ROOT as _r  # noqa: F401
-    import torch
-    from transformers import AutoImageProcessor, AutoModelForDepthEstimation
-    settings = Settings(vision=True, semantic=False, depth_enabled=False)
+    settings = Settings(vision=True,semantic=False,depth_enabled=True,depth_min_interval=0)
     analyzer = Analyzer(settings)
     analyzer.warmup()
-    folder = str(settings.depth_model_dir)
-    processor = AutoImageProcessor.from_pretrained(folder, local_files_only=True)
-    model = AutoModelForDepthEstimation.from_pretrained(folder, local_files_only=True).eval()
+    depth = DepthEstimator(settings)
+    depth.warmup()
+    if not depth.status.startswith('ready'):
+        depth.close()
+        raise RuntimeError(depth.status)
     rows = []
-    for item in read_rows(CAL / 'manifest.csv'):
-        path = CAL / 'images' / item['file']
-        with Image.open(path) as source:
-            image = ImageOps.exif_transpose(source).convert('RGB')
-        image.thumbnail((640, 480))  # what the phone sends
-        box = [float(item[k]) for k in ('x1', 'y1', 'x2', 'y2')] if item.get('x1') else None
-        confidence = ''
-        if box is None:
-            _, objects, _, _ = analyzer.analyze(image, fast=True)
-            spatialize(objects, image.size)
-            hits = [o for o in objects if o['label'] == item['label']]
-            if not hits:
-                rows.append({'source': 'photo', 'label': item['label'], 'true_m': item['true_m'], 'note': 'YOLO did not detect it'})
-                continue
-            best = max(hits, key=lambda o: o['confidence'])
-            box, confidence = best['box'], best['confidence']
-        with torch.inference_mode():
-            out = model(**processor(images=image, return_tensors='pt'))
-            depth = torch.nn.functional.interpolate(out.predicted_depth.unsqueeze(1), size=(image.height, image.width), mode='bicubic')[0, 0].numpy()
-        stats = sample_object(depth, box)
-        if not stats:
-            rows.append({'source': 'photo', 'label': item['label'], 'true_m': item['true_m'], 'note': 'sampler rejected mixed or sparse depth'})
-            continue
-        rows.append({'source': 'photo', 'label': item['label'], 'true_m': item['true_m'], 'z_server_m': stats['distance_m'], 'p10_m': stats['p10_m'],
-                     'p25_m': stats['p25_m'], 'median_box_m': stats['median_all_m'], 'spread_m': stats['depth_spread_m'],
-                     'box_cx_frac': round(((box[0] + box[2]) / 2) / image.width - .5, 3), 'confidence': confidence, 'frame_age_s': '', 'note': ''})
-    out = CAL / 'photo-results.csv'
-    with open(out, 'w', newline='', encoding='utf-8') as handle:
-        writer = csv.DictWriter(handle, fieldnames=FIELDS)
-        writer.writeheader()
-        writer.writerows([{k: r.get(k, '') for k in FIELDS} for r in rows])
-    print(f'wrote {out}')
-    print_report(rows, hfov)
+    try:
+        for item in read_rows(CAL/'manifest.csv'):
+            row = dict(source='photo',label=item['label'],true_m=item['true_m'],
+                       depth_scale=settings.depth_scale,device='photo-camera')
+            try:
+                manual = [float(item[k]) for k in ('x1','y1','x2','y2')] if item.get('x1') else None
+                with Image.open(CAL/'images'/item['file']) as source:
+                    image,box = prepare_photo(source,manual)
+                if box is None:
+                    _,objects,_,_ = analyzer.analyze(image,fast=True)
+                    spatialize(objects,image.size)
+                    hits = reliable_objects(select_objects('how far is the '+item['label'],objects))
+                    if len(hits)!=1:
+                        raise ValueError('Require one unambiguous detection or a manual box')
+                    obj = hits[0]
+                else:
+                    obj = dict(label=item['label'],box=box,confidence=1.)
+                    spatialize([obj],image.size)
+                stamp = time.time()
+                measured = depth.estimate('photo',0,image,[obj],stamp)
+                if measured.get('error') or len(measured.get('objects',[]))!=1:
+                    raise ValueError(measured.get('error','Ambiguous or sparse object depth'))
+                o = measured['objects'][0]
+                row.update(z_server_m=o['distance_m'],z_raw_m=o['distance_m_raw'],
+                           p10_m=o['p10_m'],p25_m=o['p25_m'],median_box_m=o['median_all_m'],
+                           spread_m=o['depth_spread_m'],confidence=o['confidence'],
+                           box_cx_frac=((o['box'][0]+o['box'][2])/2)/image.width-.5,
+                           image_width=image.width,image_height=image.height,
+                           generation=0,captured_at=stamp,note='manual box' if box is not None else '')
+            except (ValueError,OSError) as exc:
+                row['note'] = str(exc)
+            rows.append(row)
+    finally:
+        depth.close()
+    with open(CAL/'photo-results.csv','w',newline='',encoding='utf-8') as handle:
+        writer=csv.DictWriter(handle,fieldnames=FIELDS)
+        writer.writeheader();writer.writerows(rows)
+    print_report(rows,hfov)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('mode', choices=['images', 'report'])
-    parser.add_argument('csv', nargs='?')
-    parser.add_argument('--hfov', type=float, default=65.0, help='phone horizontal field of view in degrees (only for the off-centre note)')
-    args = parser.parse_args()
-    if args.mode == 'report':
-        if not args.csv:
-            parser.error('report needs a results CSV')
-        print_report(read_rows(args.csv), args.hfov)
-    else:
-        run_images(args.hfov)
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('mode',choices=['images','report'])
+    p.add_argument('csv',nargs='?')
+    p.add_argument('--hfov',type=float,default=65.)
+    args=p.parse_args()
+    if args.mode=='report':
+        if not args.csv:p.error('report needs a results CSV')
+        print_report(read_rows(args.csv),args.hfov)
+    else:run_images(args.hfov)
 
 
-if __name__ == '__main__':
+if __name__=='__main__':
     main()

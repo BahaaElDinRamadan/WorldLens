@@ -39,7 +39,7 @@ def test_depth_config_rejects_relative_and_larger_checkpoints():
 
 
 def test_selection_uses_requested_object_or_position_and_preserves_doorway():
-    objects = [dict(label='chair', position='left', distance_m=1), dict(label='doorway', position='center', distance_m=3)]
+    objects = [dict(label='chair', position='left', distance_m=1, confidence=.9), dict(label='doorway', position='center', distance_m=3, confidence=.9)]
     assert select_objects('How far is the door?', objects) == objects[1:]
     assert select_objects('How far is the object in front of me?', objects) == objects[1:]
     assert select_objects('How far is it?', objects) == []
@@ -114,7 +114,7 @@ def test_measurement_expires_or_disconnects_during_inference(connected, monkeypa
     client, service = connected
     def estimate(*a):
         service.devices['phone']['state'] = 'stopped'
-        return {'objects':[dict(label='chair',distance_m=2.4)]}
+        return {'objects':[dict(label='chair',distance_m=2.4,confidence=.9)]}
     monkeypatch.setattr(service.depth,'estimate',estimate)
     result = client.post('/api/ask',json={'device':'phone','question':'How far is the chair?'}).json()
     assert result['engine'] == 'distance unavailable'
@@ -144,7 +144,7 @@ def test_safety_http_request_responds_while_depth_is_busy(connected, monkeypatch
 def test_metric_context_requires_same_frame_session_and_fresh_time(tmp_path):
     estimator=DepthEstimator(Settings(depth_enabled=True, data_dir=tmp_path))
     now=time.time()
-    estimator.cache[('phone',2,now)]={'objects':[dict(label='chair',distance_m=2.4)]}
+    estimator.cache[('phone',2,now)]={'objects':[dict(label='chair',distance_m=2.4,confidence=.9)]}
     assert estimator.context_for('phone',2,now)['objects'][0]['distance_m']==2.4
     assert estimator.context_for('phone',3,now) is None
     assert estimator.context_for('phone',2,now+.001) is None

@@ -43,6 +43,13 @@ class Settings:
     depth_scale: float = field(default_factory=lambda: min(2.0, max(.5, float(os.getenv('DEPTH_SCALE', '1.0')))))
     depth_min_interval: float = field(default_factory=lambda: max(1, float(os.getenv('DEPTH_MIN_INTERVAL_SECONDS', '2'))))
 
+    depth_init_timeout: float = field(default_factory=lambda: max(5, min(600, float(os.getenv('DEPTH_INIT_TIMEOUT_SECONDS', '45')))))
+    depth_init_max_attempts: int = field(default_factory=lambda: max(1, min(5, int(os.getenv('DEPTH_INIT_MAX_ATTEMPTS', '3')))))
+    depth_retry_cooldown: float = field(default_factory=lambda: max(10, float(os.getenv('DEPTH_RETRY_COOLDOWN_SECONDS', '60'))))
+    depth_answer_max_age: float = field(default_factory=lambda: max(1, min(30, float(os.getenv('DEPTH_ANSWER_MAX_AGE_SECONDS', '5')))))
+    detail_frame_max_age: float = field(default_factory=lambda: max(3, min(60, float(os.getenv('DETAIL_FRAME_MAX_AGE_SECONDS', '15')))))
+    detail_image_max_edge: int = field(default_factory=lambda: max(256, min(4096, int(os.getenv('DETAIL_IMAGE_MAX_EDGE', '1600')))))
+
     def prepare(self):
         self.data_dir.mkdir(parents=True, exist_ok=True)
         (self.data_dir / 'frames').mkdir(exist_ok=True)

@@ -1,6 +1,7 @@
-"""On-demand indoor metric depth. One isolated CPU model; no detector locks."""
+"""On-demand indoor metric depth. One isolated model worker; no detector locks."""
 from collections import OrderedDict
 import json
+import copy
 import logging
 import math
 import multiprocessing as mp
@@ -16,7 +17,7 @@ from .obstacles import HAZARD_PRIORITY
 log = logging.getLogger('worldlens')
 MODEL_ID = "depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf"
 MODEL_REVISION = "8078d68a9c75a972131914f6afd0c1723be0da7f"
-DISTANCE_Q = re.compile(r"\b(how far|how close|distance|closest|nearest|far away|a quelle distance|quelle distance|combien de metres|plus proche|a combien)\b|كم يبعد|كم تبعد|ما بعد|المسافة|مسافة|اقرب|بعد الكرسي|بعد الباب", re.I)
+DISTANCE_Q = re.compile(r"\b(how far|how close|how distant|how many (?:meters?|metres?|feet)|distance|closest|nearest|far away|a quelle distance|quelle distance|combien de metres|plus proche|a combien)\b|كم يبعد|كم تبعد|ما بعد|المسافة|مسافة|اقرب|بعد الكرسي|بعد الباب", re.I)
 CENTER_Q = re.compile(r"\b(front|ahead|devant|center|centre)\b|امامي|امام|قدامي", re.I)
 CLOSEST_Q = re.compile(r"\b(closest|nearest|plus proche)\b|اقرب", re.I)
 
@@ -35,7 +36,7 @@ def validate_config(config):
 
 
 def sample_object(depth, box):
-    """Median of inset, trimmed valid pixels; reject small or mixed-depth regions."""
+    """Conservative foreground cluster in an inset box; ambiguity produces no measurement."""
     if len(box) != 4 or not all(math.isfinite(float(v)) for v in box):
         return None
     height, width = depth.shape
@@ -48,19 +49,39 @@ def sample_object(depth, box):
     if right-left < 4 or bottom-top < 4:
         return None
     pixels = depth[top:bottom, left:right]
-    values = pixels[np.isfinite(pixels) & (pixels > .1) & (pixels < 19.8)]
+    valid = np.isfinite(pixels) & (pixels > .1) & (pixels < 19.8)
+    values = np.sort(pixels[valid])
     if values.size < 16 or values.size < pixels.size*.6:
         return None
-    low, median, high = np.percentile(values, [20, 50, 80])
+    # An inset box is not an object mask. Never silently call a dominant far
+    # background the object when a smaller, materially nearer surface is present.
+    margin = int(values.size*.01)
+    cluster_values = values[margin:-margin] if margin else values
+    jumps = np.diff(cluster_values)
+    cuts = np.flatnonzero(jumps > max(.25, float(np.median(values))*.15))
+    foreground = cluster_values
+    if cuts.size:
+        cut = int(cuts[0])+1
+        if cut < cluster_values.size*.65:
+            return None
+        foreground = cluster_values[:cut]
+        central = pixels[pixels.shape[0]//4:3*pixels.shape[0]//4,
+                         pixels.shape[1]//4:3*pixels.shape[1]//4]
+        if not central.size or np.mean(np.isfinite(central) & (central >= foreground[0]) &
+                                       (central <= foreground[-1])) < .6:
+            return None
+    low, median, high = np.percentile(foreground, [10, 50, 90])
     if high-low > max(.35, median*.35):
         return None
-    trimmed = values[(values >= low) & (values <= high)]
-    return {'distance_m': round(float(np.median(trimmed)), 1),
+    trimmed = foreground[(foreground >= low) & (foreground <= high)]
+    raw = float(np.median(trimmed))
+    return {'distance_m': round(raw, 1), 'distance_m_raw': raw,
             'depth_spread_m': round(float(high-low), 2), 'depth_samples': int(values.size),
-            # Diagnostics for calibration: a box also contains background, so compare the estimators
-            # against tape-measured distances before trusting any one of them.
-            'p10_m': round(float(np.percentile(values, 10)), 2), 'p25_m': round(float(np.percentile(values, 25)), 2),
-            'median_all_m': round(float(median), 2), 'image_size': [int(width), int(height)]}
+            'foreground_fraction': round(float(foreground.size/values.size), 3),
+            'p10_m': round(float(np.percentile(values, 10)), 2),
+            'p25_m': round(float(np.percentile(values, 25)), 2),
+            'median_all_m': round(float(np.median(values)), 2),
+            'image_size': [int(width), int(height)]}
 
 
 DOOR_STATE_Q = re.compile(
@@ -216,14 +237,22 @@ def _serve(connection, model_dir, threads, device='auto'):
         # (it closes the pipe and terminates the worker), so the child must not print a traceback.
         import signal
         signal.signal(signal.SIGINT, signal.SIG_IGN)
+        stage = 'importing libraries'
+        connection.send({'stage': stage})
         import torch
         from transformers import AutoImageProcessor, AutoModelForDepthEstimation
         torch.set_num_threads(threads)
         torch.set_num_interop_threads(1)
+        stage = 'validating local checkpoint'
+        connection.send({'stage': stage})
         config = json.loads((ROOT/model_dir/'config.json').read_text(encoding='utf-8'))
         validate_config(config)
         processor = AutoImageProcessor.from_pretrained(str(ROOT/model_dir), local_files_only=True, trust_remote_code=False)
+        stage = 'loading weights'
+        connection.send({'stage': stage})
         model = AutoModelForDepthEstimation.from_pretrained(str(ROOT/model_dir), local_files_only=True, trust_remote_code=False).eval()
+        stage = 'initializing device'
+        connection.send({'stage': stage})
         chosen = 'cuda' if device in ('auto', 'cuda') and torch.cuda.is_available() else 'cpu'
         if device == 'cuda' and chosen != 'cuda':
             raise RuntimeError('DEPTH_DEVICE=cuda but PyTorch cannot access the GPU')
@@ -237,9 +266,10 @@ def _serve(connection, model_dir, threads, device='auto'):
                 raise
             chosen = 'cpu'  # e.g. a PyTorch build without kernels for this GPU: fall back, do not fail
             model = model.to('cpu')
-        connection.send({'ready': True, 'device': chosen, 'parameters': sum(p.numel() for p in model.parameters())})
+        connection.send({'ready': True, 'device': chosen, 'parameters': sum(p.numel() for p in model.parameters()), 'stage': 'ready'})
         while True:
             message = connection.recv()
+            stage = 'inference'
             image, objects = message[0], message[1]
             mode = message[2] if len(message) > 2 else 'objects'
             started = time.perf_counter()
@@ -261,7 +291,7 @@ def _serve(connection, model_dir, threads, device='auto'):
         pass  # parent closed the pipe or the console interrupted: normal shutdown
     except Exception as exc:
         try:
-            connection.send({'error': type(exc).__name__ + ': ' + str(exc)[:180]})
+            connection.send({'error': type(exc).__name__ + ': ' + str(exc)[:180], 'stage': locals().get('stage', 'inference')})
         except (OSError, EOFError):
             pass
     finally:
@@ -276,6 +306,12 @@ class DepthEstimator:
         self.status = 'not loaded (on demand)' if settings.depth_enabled else 'disabled'
         self.cache = OrderedDict()
         self.last_started = -100
+        self.closed = False
+        self.recovery_thread = None
+        self.diagnostics = {'model_dir': str(settings.depth_model_dir), 'requested_device': settings.depth_device,
+                            'initialization_timeout_s': settings.depth_init_timeout,
+                            'maximum_attempts': settings.depth_init_max_attempts, 'attempts': 0, 'stage': 'not started', 'last_error': None,
+                            'retry_after_monotonic': 0, 'load_ms': None}
 
     def _stop(self):
         if self.connection:
@@ -291,28 +327,69 @@ class DepthEstimator:
             return
         self._stop()
         self.status = 'loading'
+        started = time.monotonic()
+        timeout = self.settings.depth_init_timeout
+        self.diagnostics.update(stage='spawning worker', last_error=None)
         context = mp.get_context('spawn')
         self.connection, child = context.Pipe()
-        self.process = context.Process(target=_serve, args=(child, self.settings.depth_model_dir, self.settings.depth_threads, self.settings.depth_device), daemon=True)
+        self.process = context.Process(target=_serve, args=(child, self.settings.depth_model_dir,
+                                       self.settings.depth_threads, self.settings.depth_device), daemon=True)
         self.process.start()
         child.close()
-        if not self.connection.poll(45):
-            self._stop()
-            raise TimeoutError('Depth model loading exceeded 45 seconds')
-        result = self.connection.recv()
-        if not result.get('ready'):
-            self._stop()
-            raise RuntimeError(result.get('error', 'Depth initialization failed'))
+        deadline = started + timeout
+        while True:
+            remaining = deadline-time.monotonic()
+            if remaining <= 0 or not self.connection.poll(max(0, remaining)):
+                stage = self.diagnostics['stage']
+                self._stop()
+                raise TimeoutError(f'Depth initialization exceeded {timeout:g}s at {stage}')
+            result = self.connection.recv()
+            self.diagnostics['stage'] = result.get('stage', self.diagnostics['stage'])
+            if result.get('error'):
+                self._stop()
+                raise RuntimeError(result['error'])
+            if result.get('ready'):
+                break
+        self.diagnostics.update(load_ms=round((time.monotonic()-started)*1000),
+                                device=result.get('device'), last_error=None)
         self.status = f"ready ({str(result.get('device', 'cpu')).upper()}, on demand, indoor only)"
+        log.info('Depth initialized: %s diagnostics=%s', self.status, self.diagnostics)
 
     def warmup(self):
         if not self.settings.depth_enabled:
             return
         with self.lock:
+            if self.closed or self.diagnostics['attempts'] >= self.settings.depth_init_max_attempts:
+                return
+            if time.monotonic() < self.diagnostics['retry_after_monotonic']:
+                return
+            if self.process and self.process.is_alive():
+                return
+            self.diagnostics['attempts'] += 1
             try:
                 self._start()
             except Exception as exc:
-                self.status = 'unavailable: ' + type(exc).__name__
+                self._stop()
+                message = f'{type(exc).__name__}: {exc}'
+                self.diagnostics.update(last_error=message,
+                    retry_after_monotonic=time.monotonic()+self.settings.depth_retry_cooldown)
+                self.status = 'unavailable: '+message
+                log.warning('Depth initialization failed: %s diagnostics=%s', message, self.diagnostics)
+
+    def request_recovery(self):
+        """Only demand after a failure may schedule a retry; no polling/retry loop."""
+        if (self.closed or not self.diagnostics['attempts']
+                or self.diagnostics['attempts'] >= self.settings.depth_init_max_attempts
+                or time.monotonic() < self.diagnostics['retry_after_monotonic']
+                or self.recovery_thread and self.recovery_thread.is_alive()):
+            return False
+        self.recovery_thread = threading.Thread(target=self.warmup, name='depth-recovery', daemon=True)
+        self.recovery_thread.start()
+        return True
+
+    @staticmethod
+    def object_key(obj):
+        return (obj.get('label'), tuple(obj.get('box', ())), obj.get('confidence'), obj.get('position'))
 
     def estimate(self, device, generation, image, objects, captured_at, mode='objects'):
         settings = self.settings
@@ -328,50 +405,62 @@ class DepthEstimator:
         if not self.lock.acquire(blocking=False):
             log.info('Distance rejected: depth busy or loading'); return {'error': 'depth busy or loading'}
         try:
-            key = (device, generation, captured_at) if mode == 'objects' else (device, generation, captured_at, mode)
+            key = (device, generation, captured_at, mode, tuple(sorted((self.object_key(o) for o in objects), key=repr)))
             cached = self.cache.get(key)
             if cached:
-                return {**cached, 'cached': True}
+                return {**copy.deepcopy(cached), 'cached': True, 'frame_age_at_question_s': round(question_age, 2),
+                        'frame_age_at_answer_s': round(time.time()-captured_at, 2)}
             if time.monotonic()-self.last_started < settings.depth_min_interval:
                 log.info('Distance rejected: depth rate limited; ask again shortly'); return {'error': 'depth rate limited; ask again shortly'}
             if not self.process or not self.process.is_alive():
-                log.info('Distance rejected: depth model not ready; restart backend to reload'); return {'error': 'depth model not ready; restart backend to reload'}
+                self.request_recovery()
+                return {'error': 'depth model not ready', 'diagnostics': dict(self.diagnostics)}
             self.last_started = time.monotonic()
             self.connection.send((image, objects, mode))
             if not self.connection.poll(settings.depth_timeout):
                 self._stop()
                 self.status = 'unavailable: inference timeout; worker stopped'
+                self.diagnostics.update(last_error=self.status, retry_after_monotonic=time.monotonic()+settings.depth_retry_cooldown)
                 log.info('Distance rejected: depth inference timed out'); return {'error': 'depth inference timed out'}
             result = self.connection.recv()
             scale = settings.depth_scale
-            if scale != 1.0 and 'error' not in result:
+            if 'error' not in result:
+                result = copy.deepcopy(result)
                 for o in result.get('objects', []):
-                    o['distance_m_raw'] = o['distance_m']
-                    o['distance_m'] = round(o['distance_m'] * scale, 1)
-                if result.get('door'):
-                    for k in ('near_m', 'median_m'):
-                        result['door'][k] = round(result['door'][k] * scale, 1)
+                    raw = o.get('distance_m_raw', o.get('distance_m'))
+                    if not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw <= 0:
+                        raise ValueError('Invalid metric depth result')
+                    o['distance_m_raw'] = raw
+                    o['distance_m'] = round(raw*scale, 1)
+                    for field in ('p10_m', 'p25_m', 'median_all_m', 'depth_spread_m'):
+                        if field in o:
+                            o[field+'_raw'] = o[field]
+                            o[field] = round(o[field]*scale, 2)
+                if result.get('door') and scale != 1.0:
+                    for field in ('near_m', 'median_m', 'spread_m'):
+                        result['door'][field] = round(result['door'][field]*scale, 2)
                 result['depth_scale'] = scale
             if 'error' in result:
                 self.status = 'unavailable: inference failed'
+                self.diagnostics.update(last_error=result.get('error'),
+                    retry_after_monotonic=time.monotonic()+settings.depth_retry_cooldown)
                 self._stop()
                 log.info('Distance rejected: depth inference failed'); return {'error': 'depth inference failed'}
-            # Freshness is judged when the question is asked (checked above): the frame was at most
-            # depth_max_age old then. Inference itself takes ~2 s on CPU, so also demanding that the
-            # frame be younger than depth_max_age *after* inference rejected a large share of valid
-            # measurements. Stream loss or a camera session change during inference is still
-            # rejected by the caller.
+            if time.time()-captured_at > settings.depth_answer_max_age:
+                return {'error': 'measurement expired before answer'}
             result.update(captured_at=captured_at, cached=False, model=MODEL_ID, indoor_only=True,
                           frame_age_at_question_s=round(question_age, 2),
                           frame_age_at_answer_s=round(time.time()-captured_at, 2))
             log.info('Distance measured: device=%s objects=%d inference_ms=%s frame_age_at_question=%.2fs at_answer=%.2fs',
                      device, len(result.get('objects', [])), result.get('inference_ms'), question_age, time.time()-captured_at)
-            self.cache[key] = result
+            self.cache[key] = copy.deepcopy(result)
             while len(self.cache) > 6:
                 self.cache.popitem(last=False)
             return result
         except Exception as exc:
             self.status = 'unavailable: ' + type(exc).__name__
+            self.diagnostics.update(last_error=f'{type(exc).__name__}: {exc}',
+                retry_after_monotonic=time.monotonic()+settings.depth_retry_cooldown)
             self._stop()
             return {'error': 'depth unavailable'}
         finally:
@@ -383,32 +472,55 @@ class DepthEstimator:
         if not self.lock.acquire(blocking=False):
             return None
         try:
-            result = self.cache.get((device, generation, captured_at))
-            if not result:
+            objects = {}
+            for key, result in self.cache.items():
+                if key[:3] == (device, generation, captured_at):
+                    for obj in reliable_objects(result.get('objects', [])):
+                        objects[self.object_key(obj)] = dict(obj)
+            if not objects:
                 return None
             return {'captured_at': captured_at, 'valid_until': captured_at+self.settings.depth_max_age,
-                    'indoor_only': True, 'objects': [dict(obj) for obj in result['objects']]}
+                    'indoor_only': True, 'objects': list(objects.values())}
         finally:
             self.lock.release()
 
     def close(self):
+        self.closed = True
         with self.lock:
             self._stop()
             self.cache.clear()
+
+
+LEFT_Q = re.compile(r"\b(left|gauche|leftmost)\b|يسار|شمال", re.I)
+RIGHT_Q = re.compile(r"\b(right|droite|rightmost)\b|يمين", re.I)
+OBSTACLE_Q = re.compile(r"\b(obstacles?|hazards?|obstacle|obstacles)\b|عائق|عوائق", re.I)
 
 
 def select_objects(question, objects):
     from .guidance import OBJECT_NAME, NAMES
     normalized = normalize(question)
     match = OBJECT_NAME.search(normalized)
+    result = list(objects)
     if match:
         target = NAMES[match.group()]
-        return [o for o in objects if o['label'] == target or (target == 'door' and o['label'] == 'doorway')]
-    if CENTER_Q.search(normalized):
-        return [o for o in objects if o.get('position') == 'center' and o['label'] in (HAZARD_PRIORITY.keys() | {'doorway'})]
-    if CLOSEST_Q.search(normalized):
-        return [o for o in objects if o['label'] in (HAZARD_PRIORITY.keys() | {'doorway'})]
-    return []
+        result = [o for o in result if o['label'] == target or (target == 'door' and o['label'] == 'doorway')]
+    elif OBSTACLE_Q.search(normalized):
+        result = [o for o in result if o['label'] in HAZARD_PRIORITY or o['label'] == 'doorway']
+    elif not (CENTER_Q.search(normalized) or LEFT_Q.search(normalized) or RIGHT_Q.search(normalized)
+              or CLOSEST_Q.search(normalized)):
+        return []
+    positions = [name for name, pattern in (('left', LEFT_Q), ('right', RIGHT_Q), ('center', CENTER_Q))
+                 if pattern.search(normalized)]
+    if len(positions) > 1:
+        return []
+    if positions:
+        result = [o for o in result if o.get('position') == positions[0]]
+    if re.search(r'\b(leftmost|rightmost)\b', normalized) and result:
+        reverse = 'rightmost' in normalized
+        with_boxes = [o for o in result if len(o.get('box', ())) == 4]
+        if with_boxes:
+            result = sorted(with_boxes, key=lambda o: o['box'][0]+o['box'][2], reverse=reverse)[:1]
+    return result
 
 
 def reliable_objects(objects):
@@ -417,15 +529,25 @@ def reliable_objects(objects):
     Measured on a real photo: the nearest of three chair detections was the weakest, 15 px wide, and its
     depth became the spoken answer. Keep detections at least 60% as confident as the best of their kind.
     """
+    objects = [o for o in objects if isinstance(o.get('confidence'), (int, float))
+               and math.isfinite(o['confidence']) and 0 <= o['confidence'] <= 1]
     best = {}
     for o in objects:
         best[o['label']] = max(best.get(o['label'], 0), o.get('confidence') or 0)
-    return [o for o in objects if (o.get('confidence') or 0) >= max(.25, .6 * best[o['label']])] or list(objects)
+    return [o for o in objects if (o.get('confidence') or 0) >= max(.25, .6 * best[o['label']])]
 
 
 def distance_reply(question, measurement, lang):
     measured = reliable_objects(select_objects(question, measurement.get('objects', [])))
-    if measurement.get('error') or not measured:
+    from .guidance import OBJECT_NAME
+    q = normalize(question)
+    unspecified = not (OBJECT_NAME.search(q) or CLOSEST_Q.search(q) or CENTER_Q.search(q) or LEFT_Q.search(q) or RIGHT_Q.search(q))
+    ambiguous = unspecified or measurement.get('error') == 'ambiguous object reference' or (len(measured) > 1 and not CLOSEST_Q.search(normalize(question)))
+    if ambiguous:
+        text = {'en': 'Which object do you mean? Specify its kind and left, right or center, or ask for the closest one.',
+                'fr': 'De quel objet parlez-vous ? Précisez son type et sa position, ou demandez le plus proche.',
+                'ar': 'أي جسم تقصد؟ حدد نوعه وموقعه يميناً أو يساراً أو أمامك، أو اسأل عن الأقرب.'}[lang]
+    elif measurement.get('error') or not measured:
         text = {'en': 'I cannot give a current distance for that object. Point the camera steadily at it indoors and ask again.',
                 'fr': 'Je ne peux pas donner de distance actuelle pour cet objet. Cadrez-le en intérieur et réessayez.',
                 'ar': 'لا أستطيع تقدير المسافة الحالية لهذا الجسم. ثبّت الكاميرا عليه داخل المبنى واسأل مجدداً.'}[lang]
@@ -439,6 +561,6 @@ def distance_reply(question, measurement, lang):
                 'fr': f'{name.capitalize()} : environ {value} mètres de la caméra. Estimation en intérieur, pouvant être inexacte ; elle ne garantit pas un passage sûr.',
                 'ar': f'{name}: على مسافة تقريبية {value} متر من الكاميرا. تقدير داخل المبنى وقد يكون غير دقيق ولا يؤكد أن الطريق آمن.'}[lang]
     return {'text': text, 'spoken_text': text, 'speech_lang': lang, 'text_direction': 'rtl' if lang == 'ar' else 'auto',
-            'engine': 'YOLO-World + Depth Anything V2 Metric Indoor Small' if measured and not measurement.get('error') else 'distance unavailable',
+            'engine': 'YOLO-World + Depth Anything V2 Metric Indoor Small' if measured and not measurement.get('error') and not ambiguous else 'distance unavailable',
             'uncertain': True, 'distance_measurement': measurement,
-            'notice': 'Approximate indoor camera-depth estimate, not calibrated ranging. Outdoor, transparent, reflective and sparse objects are unreliable.'}
+            'notice': 'Approximate monocular indoor camera-depth estimate, not precision ranging. Outdoor, transparent, reflective and sparse objects are unreliable.'}

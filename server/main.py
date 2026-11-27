@@ -29,9 +29,10 @@ from .config import ROOT, Settings
 from .database import Database
 from .analysis import Analyzer
 from .obstacles import HAZARD_PRIORITY
-from .depth import DepthEstimator, wants_distance, select_objects, distance_reply, CENTER_Q, wants_door_state, door_reply, DOOR_LABELS, DOOR_CHECK_PROMPT, combine_door, door_state_reply
+from .depth import reliable_objects, CLOSEST_Q, DepthEstimator, wants_distance, select_objects, distance_reply, CENTER_Q, wants_door_state, door_reply, DOOR_LABELS, DOOR_CHECK_PROMPT, combine_door, door_state_reply
 from .privacy import get_privacy, FacePrivacy, PrivacyError, ProtectedImage
 from .preview import LivePreview, RawImage
+from .clocks import wants_clock
 from .assistant import Assistant, SAFETY_Q, IDENTITY_Q, UNCERTAIN, policy_reply, wants_text, _request_vision as request_vision
 from . import imaging, retrieval, guidance
 from .obstacles import ObstacleTracker, spatialize
@@ -286,6 +287,34 @@ class Service:
         matching = [f for f in fresh if select_objects(data.question, f['objects'])]
         return max(matching, key=lambda f: f['ts']) if matching else None, len(frames), len(fresh)
 
+    def measurement_current(self, device, generation, captured_at, max_age=None):
+        now = time.time()
+        st = self.devices.get(device, {})
+        return (self.generation.get(device, 0) == generation
+                and st.get('state') in ('live', 'connected')
+                and 0 <= now-st.get('last_seen', 0) <= 5
+                and st.get('quality') not in ('blur', 'exposure', 'analysis error')
+                and 0 <= now-captured_at <= (max_age or self.settings.depth_answer_max_age))
+
+    def detailed_frame(self, data, generation):
+        # No frame/box borrowing: raw RGB is captured once, then protected by the
+        # evidence worker before localization, cropping or sending to any model.
+        pair = self.latest.get(data.device)
+        if not pair or not self.measurement_current(data.device, generation, pair[1], 3):
+            return None
+        raw, ts = pair
+        if (data.since is not None and ts < data.since) or (data.until is not None and ts > data.until):
+            return None
+        aligned = next((f for f in list(self.depth_history.get(data.device, ()))
+                        if f['generation'] == generation and f['ts'] == ts), {})
+        frame = dict(id=f'{data.device}:{generation}:{ts:.9f}', device=data.device,
+                     generation=generation, ts=ts, objects=aligned.get('objects', []), ocr='')
+        if isinstance(raw, RawImage):
+            frame['_image_rgb'] = raw.image
+        else:
+            frame['_image_bytes'] = raw
+        return frame
+
     async def answer_distance(self, data):
         generation = self.generation.get(data.device, 0)
         started = time.time()
@@ -300,22 +329,24 @@ class Service:
             log.info('Distance unavailable: device=%s question=%r reason=%s', data.device, data.question[:80], reason)
             measurement = {'error': 'no current aligned camera detection'}
         else:
-            objects = frame['objects']
-            measurement = await asyncio.to_thread(
-                self.depth.estimate, data.device, generation, frame['image'], objects, frame['ts'],
-            )
-            # Recheck stream state after inference, including disconnects and camera-session changes.
-            current = self.devices.get(data.device, {})
-            if (generation != self.generation.get(data.device, 0)
-                    or current.get('state') not in ('live', 'connected')
-                    or current.get('quality') in ('blur', 'exposure', 'analysis error')):
-                log.info('Distance rejected after inference: camera session changed or disconnected')
-                measurement = {'error': 'camera changed or measurement expired'}
-            elif measurement.get('error'):
-                log.info('Distance unavailable: device=%s reason=%s', data.device, measurement['error'])
+            objects = reliable_objects(select_objects(data.question, frame['objects']))
+            if len(objects) > 1 and not CLOSEST_Q.search(data.question):
+                measurement = {'error': 'ambiguous object reference'}
             else:
-                log.info('Distance available: device=%s labels=%s', data.device,
-                         [(o['label'], o.get('distance_m')) for o in select_objects(data.question, measurement.get('objects', []))])
+                measurement = await asyncio.to_thread(
+                    self.depth.estimate, data.device, generation, frame['image'], objects, frame['ts'])
+                if (not self.measurement_current(data.device, generation, frame['ts'])
+                        or measurement.get('captured_at', frame['ts']) != frame['ts']):
+                    measurement = {'error': 'camera changed or measurement expired'}
+                elif not measurement.get('error'):
+                    measurement.update(device=data.device, generation=generation, captured_at=frame['ts'])
+                    if data.understanding == 'detailed' and hasattr(self.assistant, 'confirm_distance'):
+                        # An optional visual confirmation never supplies spoken numeric values.
+                        evidence = dict(_image_rgb=frame['image'], ts=frame['ts'], objects=objects)
+                        measurement['gemma_confirmed'] = await asyncio.to_thread(
+                            self.assistant.confirm_distance, data.question, evidence, measurement)
+                        if not self.measurement_current(data.device, generation, frame['ts']):
+                            measurement = {'error': 'camera changed or measurement expired'}
         return distance_reply(data.question, measurement, data.lang), generation
 
     async def safety_distances(self, device, generation, snapshot):
@@ -338,8 +369,7 @@ class Service:
             log.info('Safety distance rejected: depth did not finish within 3 s; answering without it')
             return []
         current = self.devices.get(device, {})
-        if (measurement.get('error') or generation != self.generation.get(device, 0)
-                or current.get('state') not in ('live', 'connected')):
+        if measurement.get('error') or not self.measurement_current(device, generation, frame['ts']):
             log.info('Safety distance rejected: %s', measurement.get('error') or 'camera session changed')
             return []
         log.info('Safety distance available: %s', [(o['label'], o.get('distance_m')) for o in measurement.get('objects', [])])
@@ -922,7 +952,7 @@ def create_app(settings=None):
             and now-st.get('last_seen', 0) <= 5
             for st in service.devices.values()
         )
-        return {'ready':service.ready,'depth':service.depth.status,'analysis':dict(service.analyzer.status, privacy=service.privacy.status),'answer_mode':service.assistant.configuration(), 'detailed_vision':bool(service.settings.detail_model),
+        return {'ready':service.ready,'depth':service.depth.status,'analysis':dict(service.analyzer.status, privacy=service.privacy.status),'depth_diagnostics':dict(service.depth.diagnostics),'answer_mode':service.assistant.configuration(), 'detailed_vision':bool(service.settings.detail_model),
                 'retention_minutes':service.settings.keep_minutes,
                 'queue_size':service.queue.qsize(),
                 'processing': {
@@ -978,18 +1008,33 @@ def create_app(settings=None):
         data = SimpleNamespace(device=device, question=f'how far is the {label}', since=None, until=None, mode='live')
         generation = service.generation.get(device, 0)
         now = time.time()
+        if not service.current_detection_snapshot(device, now):
+            return {'ok': False, 'reason': 'No current usable camera session.'}
         frame, held, fresh = service.depth_candidate(data, generation, now)
         if frame is None:
             return {'ok': False, 'reason': f'no fresh frame contains "{label}" ({fresh} fresh of {held} held)'}
-        wanted = [o for o in frame['objects'] if select_objects(data.question, [o])]
+        wanted = reliable_objects(select_objects(data.question, frame['objects']))
+        if len(wanted) != 1:
+            return {'ok': False, 'reason': 'Center one unambiguous, confident calibration object.'}
+        if wanted[0].get('position') != 'center':
+            return {'ok': False, 'reason': 'Center the calibration object.'}
         started = time.perf_counter()
         measurement = await asyncio.to_thread(service.depth.estimate, device, generation, frame['image'], wanted, frame['ts'])
-        return {'ok': 'error' not in measurement, 'error': measurement.get('error'), 'label': label,
-                'frame_age_at_question_s': round(now - frame['ts'], 2), 'inference_ms': measurement.get('inference_ms'),
-                'depth_scale': service.settings.depth_scale, 'build': BUILD, 'wall_ms': round((time.perf_counter()-started)*1000),
-                'objects': [{k: o.get(k) for k in ('label', 'confidence', 'box', 'position', 'area_ratio', 'distance_m', 'distance_m_raw',
-                                                    'p10_m', 'p25_m', 'median_all_m', 'depth_spread_m', 'depth_samples', 'image_size')}
-                            for o in measurement.get('objects', [])]}
+        if (not service.measurement_current(device, generation, frame['ts'])
+                or measurement.get('captured_at', frame['ts']) != frame['ts']):
+            return {'ok': False, 'reason': 'Camera session changed or measurement expired.'}
+        objects = reliable_objects(select_objects(data.question, measurement.get('objects', [])))
+        return {'ok': not measurement.get('error') and len(objects) == 1,
+                'error': measurement.get('error'), 'label': label, 'device': device,
+                'generation': generation, 'captured_at': frame['ts'],
+                'frame_age_at_question_s': round(now-frame['ts'], 2),
+                'frame_age_at_answer_s': round(time.time()-frame['ts'], 2),
+                'inference_ms': measurement.get('inference_ms'), 'depth_scale': service.settings.depth_scale,
+                'build': BUILD, 'wall_ms': round((time.perf_counter()-started)*1000),
+                'objects': [{k:o.get(k) for k in ('label', 'confidence', 'box', 'position', 'area_ratio',
+                    'distance_m', 'distance_m_raw', 'p10_m', 'p25_m', 'median_all_m', 'depth_spread_m',
+                    'depth_samples', 'foreground_fraction', 'image_size')} for o in objects]}
+
 
     @api.get('/diagnostics')
     async def diagnostics(who: Principal = Depends(auth)):
@@ -1225,6 +1270,8 @@ def create_app(settings=None):
         live_safety_question = data.mode == 'live' and bool(SAFETY_Q.search(data.question)) and not wants_text(data.question) and not distance_question
         door_state_question = bool(data.mode == 'live' and wants_door_state(data.question) and not wants_text(data.question)
                                    and not distance_question and not live_safety_question)
+        clock_question = wants_clock(data.question) and not distance_question and not live_safety_question and not policy_reply(data.question, data.lang)
+        target = None
         urgent_question = live_safety_question or distance_question or door_state_question
         route = 'distance' if distance_question else 'door-depth' if door_state_question else 'safety-walk' if live_safety_question else None
         if live_safety_question:
@@ -1277,9 +1324,20 @@ def create_app(settings=None):
                     round(snapshot_age*1000) if current else None
                 )
                 stage_timing['live_detection_available'] = current
+            elif clock_question and data.mode == 'live':
+                route = 'clock'
+                hits = []
+                answer_generation = service.generation.get(data.device, 0)
+                frame = service.detailed_frame(data, answer_generation)
+                model_frames = [frame] if frame else []
+                result = await asyncio.to_thread(service.assistant.answer, data.question, model_frames, data.lang, data.understanding)
+                if frame and not service.measurement_current(data.device, answer_generation, frame['ts'],
+                                                             service.settings.detail_frame_max_age):
+                    from .clocks import unreadable
+                    result = unreadable(data.lang, 'Camera session changed or captured image expired.')
             elif not distance_question:
                 target = guidance.target_for(data.question) if not policy_reply(data.question, data.lang) else None
-                if target and wants_text(data.question):
+                if target and (wants_text(data.question) or clock_question):
                     target = None
                 route = 'locate-yolo' if target else 'assistant'
                 log.info(
@@ -1308,7 +1366,7 @@ def create_app(settings=None):
                     if target == 'chair' and data.mode == 'live':
                         tracker = service.obstacles.setdefault(data.device, ObstacleTracker())
                         tracker.find_chair_until = time.time() + 60
-            elif not urgent_question:
+            elif not urgent_question and not (clock_question and data.mode == 'live'):
                 # Shared lock ensures retention cannot delete evidence during an answer.
                 lock_wait_started = time.perf_counter()
                 async with service.work_lock:
@@ -1383,6 +1441,18 @@ def create_app(settings=None):
                         round((time.perf_counter()-persistence_started)*1000),
                     )
                     raise
+                # Persistence may be slow. Revalidate immediately before returning
+                # specialized live evidence, including camera changes during the write.
+                if answer_generation != service.generation.get(data.device, 0):
+                    raise HTTPException(409, 'Camera changed before the answer was sent. Ask again.')
+                measured_at = (result.get('distance_measurement') or {}).get('captured_at')
+                if distance_question and measured_at is not None and not service.measurement_current(
+                        data.device, answer_generation, measured_at):
+                    raise HTTPException(409, 'Distance frame expired before the answer was sent. Ask again.')
+                if (clock_question and data.mode == 'live' and result.get('visible_time') is not None
+                        and not service.measurement_current(data.device, answer_generation, frame['ts'],
+                                                            service.settings.detail_frame_max_age)):
+                    raise HTTPException(409, 'Clock frame expired before the answer was sent. Ask again.')
                 stage_timing['persistence_ms'] = round((time.perf_counter()-persistence_started)*1000)
                 stage_timing['total_ms'] = round((time.perf_counter()-start)*1000)
                 result['processing_timing'] = stage_timing

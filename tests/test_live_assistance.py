@@ -279,7 +279,8 @@ def test_distance_answer_uses_the_confident_detection_not_the_nearest_weak_one()
                dict(label='chair', confidence=.25, distance_m=13.6)]
     assert '12.1' in distance_reply('How far is the chair?', {'objects': objects}, 'en')['text']
     both = [dict(label='chair', confidence=.68, distance_m=3.0), dict(label='chair', confidence=.55, distance_m=2.0)]
-    assert '2.0' in distance_reply('How far is the chair?', {'objects': both}, 'en')['text']  # two real chairs: nearest wins
+    assert 'Which object' in distance_reply('How far is the chair?', {'objects': both}, 'en')['text']
+    assert '2.0' in distance_reply('How far is the closest chair?', {'objects': both}, 'en')['text']
 
 
 def test_slow_image_model_sends_overview_questions_to_the_fast_detector(tmp_path, monkeypatch):

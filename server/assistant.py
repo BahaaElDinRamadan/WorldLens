@@ -15,6 +15,8 @@ from .ocr import read_label, requested_language, text_language
 from .privacy import protect_bytes
 from .obstacles import describe, object_summary, HAZARD_PRIORITY as HAZARD_RANK
 from .depth import wants_distance, distance_reply, reliable_objects
+from .clocks import wants_clock, read_clock
+from .details import ProtectedView
 from .scene import SceneUnderstanding, DETAIL_Q, MEDICINE
 
 log = logging.getLogger(__name__)
@@ -128,7 +130,7 @@ def _request_vision(settings, question, frames, system, max_tokens=128):
         parsed_base.hostname in ('localhost', '127.0.0.1', '::1')
         and parsed_base.port == 11434
     )
-    image_edge = 256 if local_ollama else 512
+    image_edge = settings.detail_image_max_edge
     evidence = []
     images = []
     for index, frame in enumerate(frames[:1] if local_ollama else frames):
@@ -151,18 +153,31 @@ def _request_vision(settings, question, frames, system, max_tokens=128):
                 **{key: metric[key] for key in ('captured_at', 'valid_until', 'indoor_only')},
                 'objects': [{key: obj.get(key) for key in ('label', 'position', 'distance_m')} for obj in metric.get('objects', [])],
             }
-        raw_image = frame.get('_image_bytes')
-        if raw_image is None and frame.get('path') and Path(frame['path']).is_file():
-            raw_image = Path(frame['path']).read_bytes()
+        view = frame.get('_protected_view')
+        rgb = frame.get('_image_rgb')
+        if isinstance(view, ProtectedView):
+            raw_image = view.jpeg
+            evidence[-1]['source_region'] = list(view.region)
+            evidence[-1]['source_size'] = list(view.source_size)
+        elif rgb is not None:
+            from .details import protect_frame
+            raw_image = protect_frame(frame, settings).jpeg
+        else:
+            raw_image = frame.get('_image_bytes')
+            if raw_image is None and frame.get('path') and Path(frame['path']).is_file():
+                raw_image = Path(frame['path']).read_bytes()
+            if raw_image:
+                raw_image = protect_bytes(raw_image, settings.face_model)
         if raw_image:
-            raw_image = protect_bytes(raw_image, settings.face_model)
             with Image.open(io.BytesIO(raw_image)) as source:
-                image = source.convert('RGB')
+                image = source
                 original_width, original_height = image.size
-                image.thumbnail((image_edge, image_edge))
-                output = io.BytesIO()
-                image.save(output, format='JPEG', quality=82, optimize=True)
-                raw_image = output.getvalue()
+                if max(image.size) > image_edge:
+                    image = source.convert('RGB')
+                    image.thumbnail((image_edge, image_edge))
+                    output = io.BytesIO()
+                    image.save(output, format='JPEG', quality=92)
+                    raw_image = output.getvalue()
             image_index = len(images)
             images.append(raw_image)
             evidence[-1]['image_index'] = image_index
@@ -650,6 +665,21 @@ class Assistant:
             return UNCERTAIN[lang]
         return ' '.join(parts)
 
+    def confirm_distance(self, question, frame, measurement):
+        if not self._vision_available():
+            return False
+        evidence = {**frame, '_metric_depth': {
+            'captured_at': frame['ts'], 'valid_until': frame['ts']+self.settings.depth_answer_max_age,
+            'indoor_only': True, 'objects': measurement.get('objects', [])}}
+        try:
+            parsed = _request_vision(self.settings, question, [evidence],
+                'Confirm the selected object from the captured image and the supplied metric_depth_at_capture. '
+                'Those approximate monocular meters are immutable measured evidence. Never estimate, change, '
+                'convert or output distances. Return only JSON: {"matches_requested_object":boolean,"uncertain":boolean}.')
+            return parsed.get('matches_requested_object') is True and parsed.get('uncertain') is False
+        except (ValueError, OSError, RuntimeError, httpx.HTTPError):
+            return False
+
     def answer(self, question, frames, lang, understanding='auto'):
         if IDENTITY_Q.search(question):
             _log_question_route(question, 'policy', 'identity questions are not answered')
@@ -700,6 +730,8 @@ class Assistant:
         if MEDICINE.search(question):
             _log_question_route(question, 'local detail', 'medical question uses the local detail path')
             return SceneUnderstanding(s).answer(question, frames, lang)
+        if wants_clock(question):
+            return read_clock(self.settings, question, frames, lang, _request_vision, read_label, self._vision_available())
         if wants_text(question):
             _log_question_route(question, 'OCR', 'question requests visible text')
             return read_evidence(frames, lang, question)

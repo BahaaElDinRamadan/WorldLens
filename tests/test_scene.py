@@ -195,10 +195,10 @@ def test_door_question_sends_recent_image_to_configured_vision_model(tmp_path,mo
     assert captured['payload']['options']['num_predict']==256
     assert captured['payload']['options']['num_thread']==min(2,os.cpu_count() or 2)
     encoded_image=base64.b64decode(content['images'][0])
-    assert Image.open(io.BytesIO(encoded_image)).size==(256,128)
+    assert Image.open(io.BytesIO(encoded_image)).size==(800,400)
     assert evidence[0]['label']=='wall' and evidence[0]['confidence']==.8
     assert 'detector labels are fallible' in messages[0]['content']
-    assert evidence[0]['box']==[0,0,256,128]
+    assert evidence[0]['box']==[0,0,800,400]
     assert 'image_preprocess_ms' in result['model_timing']
     assert result['model_timing']['server_total_ms']==7
     assert result['door_state']=='partially open'
