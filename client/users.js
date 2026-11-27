@@ -27,7 +27,7 @@
     head.append(title, chips);
     const media = node('div', undefined, 'user-media');
     const body = node('div', undefined, 'user-body');
-    const refs = {card, title, chips, media, img: null,
+    const refs = {card, title, chips, media, img: null, snapshotPending: false,
       seen: field(body, 'Last seen'), battery: field(body, 'Battery'), location: field(body, 'Location'),
       question: field(body, 'Last question'), stats: field(body, 'Camera')};
     const actions = node('div', undefined, 'user-actions');
@@ -77,14 +77,27 @@
     if (user.sos) refs.chips.append(node('span', 'SOS', 'chip chip-sos'));
     refs.chips.append(node('span', user.online ? (user.camera_live ? 'Camera live' : 'Online') : 'Offline', user.online ? 'chip chip-online' : 'chip chip-offline'));
     if (!user.paired) refs.chips.append(node('span', 'Browser', 'chip'));
-    // Live thumbnail: one MJPEG stream per live camera, kept across refreshes so it does not flicker.
-    if (user.camera_live && !refs.img) {
-      refs.img = node('img'); refs.img.alt = `Live, face-filtered camera of ${user.name}`;
-      refs.img.src = `/api/devices/${encodeURIComponent(user.device)}/preview?t=${Date.now()}`;
-      refs.img.onerror = () => { refs.img?.remove(); refs.img = null; };
-      refs.media.replaceChildren(refs.img);
-    } else if (!user.camera_live) {
-      if (refs.img) { refs.img.remove(); refs.img = null; }
+    // Finite snapshots reuse the protected server cache. Only the selected
+    // large dashboard preview keeps a persistent MJPEG connection.
+    if (user.camera_live) {
+      if (!refs.img) {
+        const img = node('img'); img.alt = `Face-filtered camera of ${user.name}`;
+        refs.img = img;
+        img.onload = () => { if (refs.img === img) refs.snapshotPending = false; };
+        img.onerror = () => {
+          if (refs.img !== img) return;
+          refs.snapshotPending = false;
+          img.removeAttribute('src'); img.remove(); refs.img = null;
+        };
+        refs.media.replaceChildren(img);
+      }
+      if (!refs.snapshotPending) {
+        refs.snapshotPending = true;
+        refs.img.src = `/api/devices/${encodeURIComponent(user.device)}/snapshot?t=${Date.now()}`;
+      }
+    } else {
+      if (refs.img) { refs.img.removeAttribute('src'); refs.img.remove(); refs.img = null; }
+      refs.snapshotPending = false;
       refs.media.replaceChildren(node('span', user.online ? 'Camera paused' : 'No camera', 'small'));
     }
     refs.seen.textContent = user.online ? 'now' : fmtAgo(user.last_seen);
@@ -126,7 +139,7 @@
     try {
       const users = await api('/admin/users');
       const ids = new Set(users.map(u => u.device));
-      for (const [id, refs] of cards) if (!ids.has(id)) { refs.card.remove(); cards.delete(id); }
+      for (const [id, refs] of cards) if (!ids.has(id)) { refs.img?.removeAttribute('src'); refs.card.remove(); cards.delete(id); }
       for (const user of users) update(cards.get(user.device) || createCard(user), user);
       // Keep the server's order (SOS first, then online, then by name).
       for (const user of users) $('userGrid').append(cards.get(user.device).card);
@@ -162,5 +175,5 @@
   };
 
   window.startUsers = () => { refresh(); clearInterval(timer); timer = setInterval(refresh, 3000); };
-  window.stopUsers = () => { clearInterval(timer); for (const refs of cards.values()) refs.img?.removeAttribute('src'); };
+  window.stopUsers = () => { clearInterval(timer); for (const refs of cards.values()) { refs.img?.removeAttribute('src'); refs.snapshotPending = false; } };
 })();

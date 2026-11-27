@@ -124,7 +124,7 @@ class FacePrivacy:
         while len(cache) > 16:
             cache.popitem(last=False)
 
-    def protect(self, original):
+    def protect(self, original, *, detector_image=None):
         started = time.perf_counter()
         oriented = ImageOps.exif_transpose(original)
         if oriented.mode in ('RGBA', 'LA') or 'transparency' in oriented.info:
@@ -135,6 +135,15 @@ class FacePrivacy:
         if min(image.size) < 1 or image.width * image.height > 16_000_000:
             raise PrivacyError('Invalid image dimensions')
         key = (image.size, hashlib.sha256(image.tobytes()).digest())
+        if detector_image is not None:
+            # Preview-only photometric preprocessing: detection and redaction
+            # retain identical geometry. Default stored-image behavior is unchanged.
+            if (not isinstance(detector_image, Image.Image)
+                    or detector_image.mode != 'RGB' or detector_image.size != image.size
+                    or detector_image.getexif().get(274, 1) != 1):
+                raise PrivacyError('Detector input must be oriented RGB matching the original image')
+            # Never reuse detections from a different preprocessing input.
+            key += ('detector-input-v1', hashlib.sha256(detector_image.tobytes()).digest())
         with self.lock:
             hit = self.cache.get(key)
             if hit and time.monotonic() - hit[0] < 60:
@@ -145,7 +154,8 @@ class FacePrivacy:
                 self._load()
                 scale = min(1, 640 / max(image.size))
                 size = tuple(max(1, round(n * scale)) for n in image.size)
-                detection = image.resize(size, Image.Resampling.BILINEAR) if size != image.size else image
+                detector_source = image if detector_image is None else detector_image
+                detection = detector_source.resize(size, Image.Resampling.BILINEAR) if size != image.size else detector_source
                 pixels = np.ascontiguousarray(np.asarray(detection)[:, :, ::-1])
                 self.model.setInputSize(size)
                 success, faces = self.model.detect(pixels)

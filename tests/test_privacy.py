@@ -120,6 +120,8 @@ def setup_app(tmp_path, monkeypatch, engine):
     monkeypatch.setattr(main.Analyzer, 'warmup', warmup)
     monkeypatch.setattr(main.Analyzer, 'analyze', analyze)
     monkeypatch.setattr(main, 'get_privacy', lambda *args: engine)
+    # Test double for both independent privacy engines; production does not share locks.
+    monkeypatch.setattr(main, 'FacePrivacy', lambda *args: engine)
     engine.warmup = lambda: None
     return main.create_app(Settings(
         data_dir=tmp_path, token='privacy-test', vision=False, semantic=False,
@@ -201,10 +203,10 @@ def test_face_worker_cannot_block_obstacle_updates(tmp_path, monkeypatch):
     engine = fake_engine([])
     entered, release = threading.Event(), threading.Event()
     original_protect = engine.protect
-    def slow_filter(frame):
+    def slow_filter(frame, **kwargs):
         entered.set()
         assert release.wait(5)
-        return original_protect(frame)
+        return original_protect(frame, **kwargs)
     engine.protect = slow_filter
     app = setup_app(tmp_path, monkeypatch, engine)
     raw = jpeg(image())
@@ -215,6 +217,11 @@ def test_face_worker_cannot_block_obstacle_updates(tmp_path, monkeypatch):
         try:
             client.post('/api/usb/frame', params=params, content=raw).raise_for_status()
             assert entered.wait(2)
+            for _ in range(100):
+                if app.state.service.current_detection_snapshot('phone') is not None:
+                    break
+                time.sleep(.01)
+            assert app.state.service.current_detection_snapshot('phone') is not None
             assert not app.state.service.shared_latest
             app.state.service.status('phone')['sampled_at'] = 0
             started = time.perf_counter()
@@ -331,7 +338,9 @@ def test_camera_filter_failure_blocks_persistence_and_preview(tmp_path, monkeypa
         client.post('/api/usb/frame', params={'device': 'phone', 'session': session},
                     content=jpeg(image())).raise_for_status()
         for _ in range(100):
-            if app.state.service.status('phone').get('privacy') == 'blocked':
+            if (app.state.service.status('phone').get('privacy') == 'blocked'
+                    and app.state.service.current_detection_snapshot('phone') is not None
+                    and app.state.service.status('phone').get('storage_privacy') == 'blocked'):
                 break
             time.sleep(.01)
         assert app.state.service.status('phone')['privacy'] == 'blocked'

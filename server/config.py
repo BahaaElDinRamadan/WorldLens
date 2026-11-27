@@ -25,6 +25,8 @@ class Settings:
     semantic: bool = field(default_factory=lambda: os.getenv('ENABLE_SEMANTIC', 'true').lower() == 'true')
     face_model: Path = field(default_factory=lambda: Path(os.getenv('FACE_DETECTOR_MODEL') or DEFAULT_FACE_MODEL))
     ice_servers: list = field(default_factory=lambda: json.loads(os.getenv('ICE_SERVERS', '[]')))
+    # Zero follows incoming frames; positive values cap protected preview only.
+    preview_max_fps: float = field(default_factory=lambda: max(0, min(120, float(os.getenv('PREVIEW_MAX_FPS', '0')))))
     vlm_base: str = field(default_factory=lambda: os.getenv('VLM_BASE_URL', '').rstrip('/'))
     vlm_model: str = field(default_factory=lambda: os.getenv('VLM_MODEL', ''))
     vlm_key: str = field(default_factory=lambda: os.getenv('VLM_API_KEY', os.getenv('HF_TOKEN', '')), repr=False)

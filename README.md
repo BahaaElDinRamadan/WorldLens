@@ -198,6 +198,7 @@ Edit the example cases and expected answers for your real images before using re
 | Path | Responsibility |
 |---|---|
 | `server/main.py` | WebRTC receiver, latest-frame analysis queue, API, auth, lifecycle, retention |
+| `server/preview.py` | Bounded conversion/face-filter lanes, dedicated preview executors, lazy raw evidence JPEGs |
 | `server/database.py` | MySQL frames/questions, device/time indices, deletion |
 | `server/imaging.py` | Sharpness/exposure gates, duplicate gate, brightness enhancement |
 | `server/analysis.py` | YOLO-World indoor/object prompts and confidence filtering |
@@ -209,13 +210,43 @@ Edit the example cases and expected answers for your real images before using re
 | `tests/` | API, policies, lifecycle and real loopback WebRTC integration |
 | `docs/` | Presentation, responsibilities, evaluation protocol and demo checklist |
 
-Browser WebRTC delivers live video to aiortc; the native Android app posts sampled JPEG frames over its authenticated session. The receiver updates a lightweight dashboard JPEG preview and samples analysis at most once per second per device. A bounded, fair queue coalesces waiting work to the latest frame per device; one YOLO model still serializes analysis across devices. The receiver remains live while an AI answer is pending, and evidence images are copied under a short lock before generation so analysis and retention can continue during an answer.
+Browser WebRTC delivers live video to aiortc; the native Android app posts sampled JPEG frames over its authenticated session. Reception continuously drains decoded frames into an overwrite slot. Independent per-camera conversion and face-filter workers publish the newest protected JPEG directly to an in-memory preview cache, without waiting for model readiness, analysis sampling, AI requests, or persistence. Each worker has its own executor and at most one waiting frame. Analysis still samples at most once per second per device through the existing bounded, fair detection queue; one YOLO model still serializes analysis across devices. Raw RGB images are shared read-only, and raw evidence JPEGs are encoded only when a question needs them.
 
 Frame gate defaults: reject mean brightness below 15 or above 245, reject Laplacian variance below 45, reject nearly unchanged frames except a 1-second refresh. These are tunable heuristics, not universal quality thresholds. Enhancement brightens moderately dark accepted frames; it does not reconstruct unreadable text or reverse motion blur.
 
 Search considers the latest 500 frames within the retention/time range. Cross-language retrieval depends on the optional semantic model being loaded. Live object embedding and OCR run in a separate background lane so they do not hold up the detector; frames with no OCR or object labels have no text embedding. This is not image-vector search.
 
 The browser UI supports Android Chrome and iPhone Safari when the operating system/browser permits camera, microphone, speech and WebRTC. The native Android APK uses sampled JPEG upload rather than WebRTC; iOS uses the browser. The dashboard uses an authenticated MJPEG preview of the selected stream. Automated tests do not establish physical-device compatibility or six-device performance.
+
+### Live preview and GPU-laptop verification
+
+The selected large view uses one authenticated MJPEG connection. Users thumbnails request finite JPEG snapshots every Users refresh (about 3 seconds), with at most one request in flight per card. Both endpoints reuse the same already face-filtered JPEG; viewers trigger no filtering, resizing, encoding, or persistence. Snapshots are cached **on the server**, with private responses still marked `no-store`.
+
+`PREVIEW_MAX_FPS=0` (default) follows the incoming frame rate. A positive value such as `15` or `30` limits only protected preview publication. Restart the server after changing it. The former 200 ms receive throttle and 200 ms MJPEG polling delay are removed. Existing 960x720 preprocessing bounds, camera constraints, analysis sampling, AI settings, and native Android upload limits are unchanged. A 15 FPS browser camera is the initial target, not a throughput guarantee; face filtering, CPU/GPU contention, decoding, and network capacity still bound actual FPS.
+
+Face filtering remains mandatory on every published frame. The independent privacy worker applies the original quality checks on every selected frame: mean brightness below 15 or above 245, or Laplacian variance below 45, rejects the frame. Accepted frames with brightness below 70 use the original 1.35x brightness enhancement and 1% autocontrast for **detector input only**, before the unchanged detector resize. The existing padded face regions, pixelation, and Gaussian blur are applied to the corresponding original RGB image, preserving its natural appearance. One detector pass and one protected JPEG encode are used; identical inputs can reuse cached protection. Rejected frames publish nothing and never refresh an older protected frame's timestamp; the existing five-second freshness limit still applies. Reception continues and overwrite slots remain bounded, although poor capture quality deliberately reduces displayed FPS.
+
+Each camera uses a separate instance of the same YuNet filter, so AI evidence filtering cannot hold its lock. Actual filtering failure removes the live cache; `/snapshot` and new `/preview` requests return 503 until protection succeeds again. Stopped/replaced sessions cannot publish an in-flight result. Stored images keep their original protection, preprocessing, cache keys, and retention behavior.
+
+On the intended GPU laptop:
+
+1. Keep the existing model selections, thresholds, input dimensions, and AI device configuration. Record hardware, GPU driver, configuration, browser version, and actual inference device. First verify the project starts normally.
+2. Use a **browser camera** targeting 15 FPS; the native Android app still uploads at its existing sampled rate. Open the dashboard once and select that device. In browser DevTools, verify one persistent `/preview` request and finite `/snapshot` requests, including when five/six Users cards are visible. Switching the selected camera must close its previous large stream. Repeated `/api/ping` requests must continue completing while all thumbnails refresh.
+3. In the authenticated dashboard console, run the following two-point sample. It measures server publications/reception, not frames rendered by the browser:
+
+   `const sample = async () => (await (await fetch('/api/status')).json()).devices; const before = await sample(); const started = performance.now(); await new Promise(r => setTimeout(r, 10000)); const after = await sample(); const seconds = (performance.now()-started)/1000; console.table(Object.keys(after).map(device => ({device, received_fps: (after[device].received-(before[device]?.received||0))/seconds, preview_fps: ((after[device].preview?.published||0)-(before[device]?.preview?.published||0))/seconds, ...after[device].preview})));`
+
+4. Check `conversion_pending` and `filter_pending` never exceed one. Under overload, `conversion_dropped`/`filter_dropped` should increase while recent motion stays current, rather than accumulating delayed video. `convert_ms`, `filter_ms`, and `receive_to_publish_ms` expose backend stage timing. Preview `quality`, `quality_rejected`, `brightness`, `sharpness`, `detector_enhanced`, `inspection_ms`, and `enhancement_ms` distinguish quality rejection from processing/network delay. The receive_to_publish_ms value starts at application reception and excludes camera capture, upstream WebRTC decoding/backlog, network delivery, and rendering.
+5. Measure actual displayed latency by filming a millisecond clock or a flashing LED beside the dashboard using a second camera. Collect median/p95 delay at the start and after 10, 30, and 60 minutes. Use browser WebRTC diagnostics to record transmitted FPS/resolution, bitrate, packet loss, jitter, RTT, and encoding time. The MJPEG part header `X-Frame-Received-At` is a server receive timestamp, not a synchronized source capture timestamp.
+6. Repeat with one, two, then the intended number of cameras; multiple dashboard viewers; active YOLO; a pending Gemma question; OCR/depth requests; and history/gallery activity. Compare with an AI-disabled **test configuration**, without changing production model choices. Also test Wi-Fi interruption, stop/restart, device switching, and privacy-filter failure/recovery. Watch RAM, GPU/CPU load, API responsiveness, and whether delay grows.
+7. Optional caps: repeat at `PREVIEW_MAX_FPS=5` and `15`, then restore `0`. The cap should affect preview publications without stopping reception or changing the existing analysis interval.
+8. Privacy conditions: test normal light, moderately low light, severe darkness, saturation, and motion blur. Verify original quality decisions, no fresh publications for rejected frames, unchanged receive timestamps for held images, natural background appearance, and resumed publication when capture improves. Test reconnection while preprocessing/filtering is in flight. Compare detector inputs/boxes against the original enhanced-input path and record false negatives on representative labeled footage. Measure preprocessing overhead on this deployment machine; YuNet remains on its existing CPU provider even when other AI runs on GPU.
+
+Lightweight preview regressions (fake AI/privacy engines, real asynchronous scheduling and a real loopback RTC transport test; no AI throughput benchmark):
+
+`.\.venv\Scripts\python.exe -m pytest -q tests/test_preview.py tests/test_preview_privacy.py tests/test_privacy.py tests/test_live_assistance.py tests/test_voice_pipeline.py tests/test_vision_failures.py -p no:cacheprovider`
+
+`node --test tests/users_snapshots.test.js tests/handsfree_voice.test.js`
 
 ## Git and submission
 

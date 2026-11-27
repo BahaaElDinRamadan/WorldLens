@@ -30,7 +30,8 @@ from .database import Database
 from .analysis import Analyzer
 from .obstacles import HAZARD_PRIORITY
 from .depth import DepthEstimator, wants_distance, select_objects, distance_reply, CENTER_Q, wants_door_state, door_reply, DOOR_LABELS, DOOR_CHECK_PROMPT, combine_door, door_state_reply
-from .privacy import get_privacy, PrivacyError, ProtectedImage
+from .privacy import get_privacy, FacePrivacy, PrivacyError, ProtectedImage
+from .preview import LivePreview, RawImage
 from .assistant import Assistant, SAFETY_Q, IDENTITY_Q, UNCERTAIN, policy_reply, wants_text, _request_vision as request_vision
 from . import imaging, retrieval, guidance
 from .obstacles import ObstacleTracker, spatialize
@@ -147,8 +148,10 @@ class Service:
         self.depth = DepthEstimator(settings)
         self.depth_frames = {}
         self.depth_history = {}  # last few analysed frames per device, newest last
-        self.latest = {}  # Raw camera bytes remain local and in memory only.
-        self.shared_latest = {}
+        self.latest = {}  # Raw images/bytes remain local and in memory only.
+        self.shared_latest = {}  # Only successfully face-filtered JPEGs.
+        self.previews = {}
+        self.preview_conditions = {}
         self.privacy = get_privacy(str(settings.face_model))
         self.privacy_queue = asyncio.Queue(maxsize=MAX_ACTIVE_DEVICES)
         self.privacy_queued = set()
@@ -412,10 +415,15 @@ class Service:
         except Exception:
             path.unlink(missing_ok=True)
             raise
-        self.shared_latest[device] = (protected.jpeg, frame['ts'])
         st = self.status(device)
-        st.update(privacy='ready', privacy_ms=protected.elapsed_ms, faces_blurred=len(protected.boxes))
-        st.pop('privacy_error', None)
+        st.update(storage_privacy='ready')
+        st.pop('storage_error', None)
+        if frame['source'] != 'camera' and device not in self.previews:
+            # Dataset imports retain their existing protected-image behavior.
+            # Camera persistence must never publish over the live preview.
+            self.shared_latest[device] = (protected.jpeg, frame['ts'])
+            st.update(privacy='ready', privacy_ms=protected.elapsed_ms, faces_blurred=len(protected.boxes))
+            st.pop('privacy_error', None)
         st['saved'] += 1
         return record
 
@@ -444,9 +452,8 @@ class Service:
                     self.memory_queue.put_nowait((stored, frame['_image'], generation))
                     self.ocr_sampled[device] = frame['ts']
             except Exception:
-                self.shared_latest.pop(device, None)
-                self.status(device).update(privacy='blocked', privacy_error='Image filtering/storage failed.')
-                log.warning('Privacy image release blocked for device %s.', device)
+                self.status(device).update(storage_privacy='blocked', storage_error='Image filtering/storage failed.')
+                log.warning('Image persistence blocked for device %s.', device)
             finally:
                 self.privacy_queue.task_done()
 
@@ -534,17 +541,76 @@ class Service:
                     await self.stop_peer(device)
                 if device not in self.peers and now-st['last_seen']>self.settings.keep_minutes*60:
                     self.devices.pop(device,None)
+                    self.preview_conditions.pop(device, None)
                     self.previous.pop(device,None)
                     self.saved_at.pop(device,None)
             await asyncio.sleep(30)
 
-    @staticmethod
-    def to_preview(frame):
-        image = frame.to_image()
-        image.thumbnail((960,720))
-        b = io.BytesIO()
-        image.save(b,'JPEG',quality=75)
-        return image,b.getvalue()
+    def preview_condition(self, device):
+        condition = self.preview_conditions.get(device)
+        if condition is None:
+            condition = self.preview_conditions[device] = asyncio.Condition()
+        return condition
+
+    def preview_diagnostics(self, device):
+        preview = self.previews.get(device)
+        return preview.diagnostics() if preview else {}
+
+    def live_preview(self, device):
+        generation = self.generation.get(device, 0)
+        preview = self.previews.get(device)
+        if preview is not None:
+            return preview
+
+        def current():
+            return (not preview.closed and self.previews.get(device) is preview
+                    and self.generation.get(device, 0) == generation)
+
+        def on_image(image, received_at):
+            if not current():
+                return
+            # The same read-only RGB image fans out to preview and the existing
+            # analysis sampler. Raw evidence JPEG encoding is deferred until asked.
+            self.latest[device] = (RawImage(image), received_at)
+            if received_at - preview.sampled_at >= 1 and self.ready:
+                preview.sampled_at = received_at
+                try:
+                    self.sample(device, image, received_at)
+                except Exception:
+                    log.exception('Analysis sample enqueue failed for device %s.', device)
+
+        async def on_protected(protected, received_at):
+            if not current():
+                return
+            async with self.preview_condition(device):
+                if not current():
+                    return
+                self.shared_latest[device] = (protected.jpeg, received_at)
+                st = self.status(device)
+                st.update(privacy='ready', privacy_ms=protected.elapsed_ms,
+                          faces_blurred=len(protected.boxes), preview_at=received_at)
+                st.pop('privacy_error', None)
+                self.preview_condition(device).notify_all()
+
+        async def on_error():
+            if not current():
+                return
+            async with self.preview_condition(device):
+                self.shared_latest.pop(device, None)
+                st = self.status(device)
+                if st.get('privacy') != 'blocked':
+                    log.warning('Live preview face filtering failed for device %s.', device)
+                st.update(privacy='blocked', privacy_error='Live image filtering failed; preview withheld.')
+                self.preview_condition(device).notify_all()
+
+        # A separate engine/lock per camera prevents evidence filtering or another
+        # camera's slow filter from holding up this live preview.
+        preview = LivePreview(
+            device, generation, FacePrivacy(self.privacy.model_path),
+            self.settings.preview_max_fps, on_image, on_protected, on_error,
+        )
+        self.previews[device] = preview
+        return preview
 
     def sample(self, device, image, now, pose=None):
         if not self.ready:
@@ -565,23 +631,24 @@ class Service:
         self.queue.put_nowait(device)
 
     async def receive(self, device, track, pc):
-        preview_at = sample_at = 0
+        # A delayed track task from a replaced peer must not acquire or close
+        # the current session's preview workers.
+        if self.peers.get(device) is not pc:
+            return
         st = self.status(device)
+        preview = self.live_preview(device)
         try:
             while True:
+                # Drain decoded frames continuously. Never await image conversion,
+                # face filtering, inference, disk I/O, or a network viewer here.
                 frame = await track.recv()
+                if self.peers.get(device) is not pc:
+                    break
                 now = time.time()
-                st.update(state='live',last_seen=now)
+                st.update(state='live', last_seen=now)
                 st.pop('stream_error', None)
                 st['received'] += 1
-                if now-preview_at<0.2:
-                    continue
-                image,jpeg = await asyncio.to_thread(self.to_preview,frame)
-                preview_at = now
-                self.latest[device] = (jpeg,now)
-                if now-sample_at>=1 and self.ready:
-                    sample_at = now
-                    self.sample(device, image, now)
+                preview.submit_frame(frame, now)
         except MediaStreamError:
             if self.peers.get(device) is pc:
                 st['stream_error'] = 'Video track ended.'
@@ -591,9 +658,13 @@ class Service:
             st['stream_error'] = 'Video frame reception failed.'
             log.exception('Video receive error')
         finally:
+            await preview.close()
+            if self.previews.get(device) is preview:
+                self.previews.pop(device, None)
             if self.peers.get(device) is pc:
                 st['state'] = 'stopped'
-                self.latest.pop(device,None)
+                self.latest.pop(device, None)
+                self.shared_latest.pop(device, None)
 
     async def stop_peer(self, device):
         self.shared_latest.pop(device, None)
@@ -611,6 +682,9 @@ class Service:
         self.previous.pop(device, None)
         self.saved_at.pop(device, None)
         pc = self.peers.pop(device,None)
+        preview = self.previews.pop(device, None)
+        if preview:
+            await preview.close()
         if pc:
             await pc.close()
         if device in self.devices:
@@ -666,6 +740,8 @@ def create_app(settings=None):
         for task in list(service.receive_tasks):
             task.cancel()
         await asyncio.gather(*service.receive_tasks,return_exceptions=True)
+        await asyncio.gather(*(preview.close() for preview in list(service.previews.values())))
+        service.previews.clear()
         worker.cancel()
         retention.cancel()
         memory.cancel()
@@ -856,7 +932,7 @@ def create_app(settings=None):
                     'active_devices': active_devices,
                     'device_limit': MAX_ACTIVE_DEVICES,
                 },
-                'devices':{k:dict(v) for k,v in service.devices.items() if who.admin or k == who.device}}
+                'devices':{k:dict(v, preview=service.preview_diagnostics(k)) for k,v in service.devices.items() if who.admin or k == who.device}}
 
     @api.get('/devices/{device}/assistance')
     async def assistance(device: str, lang: Literal['en','fr','ar']='en', who: Principal = Depends(auth)):
@@ -995,6 +1071,7 @@ def create_app(settings=None):
         if battery is not None:
             st['battery'] = battery
         service.latest[device] = jpeg, now
+        service.live_preview(device).submit_image(image, now)
         if now-st['sampled_at'] >= 1:
             st['sampled_at'] = now
             service.sample(device, image, now, (heading, session) if heading is not None else None)
@@ -1047,37 +1124,62 @@ def create_app(settings=None):
         await service.stop_peer(device)
         return {'ok':True}
 
+    def current_preview(device):
+        pair = service.shared_latest.get(device)
+        if not pair or time.time() - pair[1] > 5:
+            raise HTTPException(503, 'No current face-filtered image is available.')
+        return pair
+
+    @api.get('/devices/{device}/snapshot')
+    async def snapshot(device: str, who: Principal = Depends(auth)):
+        own(who, device)
+        jpeg, received_at = current_preview(device)
+        # Finite response from the same already protected in-memory cache.
+        # No per-viewer filtering, JPEG encoding, database access, or frame wait.
+        return Response(jpeg, media_type='image/jpeg',
+                        headers={'X-Frame-Received-At': f'{received_at:.6f}'})
+
     @api.get('/devices/{device}/preview')
     async def preview(device: str, request: Request, who: Principal = Depends(auth)):
         own(who, device)
-        pair = service.shared_latest.get(device)
-        if not pair or time.time()-pair[1] > 5:
-            raise HTTPException(503, 'No current face-filtered image is available.')
+        current_preview(device)
+
         async def stream():
-            last, checked, fresh_at = 0, 0, time.time()
+            last = object()
+            checked, fresh_at = 0, time.time()
+            condition = service.preview_condition(device)
             while not await request.is_disconnected():
                 now = time.time()
-                # Stop when auth expires or the device is removed (checked every 2 s, not every frame).
+                # Preserve the existing authorization checks during long streams.
                 if now - checked >= 2:
                     checked = now
                     if who.admin and not admin_session(request):
                         return
                     if not who.admin and await asyncio.to_thread(service.accounts.device_for, bearer(request)) != device:
                         return
-                pair = service.shared_latest.get(device)
-                if not pair or now-pair[1]>5:
-                    # Short gaps (reconnecting phone, locked screen) keep the stream open so the dashboard
-                    # resumes by itself; only a camera gone for a minute ends it.
+                async with condition:
+                    if service.shared_latest.get(device) is last:
+                        try:
+                            await asyncio.wait_for(condition.wait_for(
+                                lambda: service.shared_latest.get(device) is not last), timeout=1)
+                        except asyncio.TimeoutError:
+                            pass  # Recheck disconnect, authorization, and freshness.
+                    pair = service.shared_latest.get(device)
+                now = time.time()
+                if not pair or now - pair[1] > 5:
                     if now - fresh_at > 60:
                         return
-                    await asyncio.sleep(.5)
+                    last = pair
                     continue
                 fresh_at = now
-                if pair[1]!=last:
-                    last = pair[1]
-                    yield b'--frame\r\nContent-Type: image/jpeg\r\n\r\n'+pair[0]+b'\r\n'
-                await asyncio.sleep(.2)
-        return StreamingResponse(stream(),media_type='multipart/x-mixed-replace; boundary=frame')
+                if pair is not last:
+                    last = pair
+                    # One immutable cached JPEG, shared by all viewers. A slow
+                    # socket resumes with the newest cache entry, never a queue.
+                    yield (b'--frame\r\nContent-Type: image/jpeg\r\n'
+                           + f'X-Frame-Received-At: {pair[1]:.6f}\r\n\r\n'.encode()
+                           + pair[0] + b'\r\n')
+        return StreamingResponse(stream(), media_type='multipart/x-mixed-replace; boundary=frame')
 
     @api.get('/frames')
     async def frames(device: str = Query(pattern=DEVICE_PATTERN), since: float | None=None, until: float | None=None, q: str=Query(default='',max_length=1000), limit: int=Query(default=40,ge=1,le=100), who: Principal = Depends(auth)):
@@ -1096,7 +1198,8 @@ def create_app(settings=None):
             raise HTTPException(404,'Frame expired or deleted.')
         own(who, f.get('device', ''))
         try:
-            protected = await asyncio.to_thread(service.privacy.protect_bytes, Path(f['path']).read_bytes())
+            raw = await asyncio.to_thread(Path(f['path']).read_bytes)
+            protected = await asyncio.to_thread(service.privacy.protect_bytes, raw)
         except (PrivacyError, OSError) as exc:
             raise HTTPException(503, 'Face privacy unavailable; image sharing is blocked.') from exc
         return Response(protected.jpeg, media_type='image/jpeg')
@@ -1232,12 +1335,17 @@ def create_app(settings=None):
                     answer_generation = service.generation.get(data.device, 0)
                     snapshot_started = time.perf_counter()
                     try:
-                        model_frames = [{**f, '_image_bytes':Path(f['path']).read_bytes()} for f in hits]
+                        model_frames = await asyncio.to_thread(
+                            lambda: [{**f, '_image_bytes':Path(f['path']).read_bytes()} for f in hits],
+                        )
                         # Preserve a fresh image for reasoning when quality/dedup gates skipped storage.
                         if data.mode == 'live' and (not hits or wants_text(data.question)):
                             preview = service.latest.get(data.device)
                             if preview and time.time()-preview[1] < 2 and (not hits or preview[1] > hits[0]['ts'] + .5) and (data.since is None or preview[1] >= data.since) and (data.until is None or preview[1] <= data.until):
-                                model_frames = [dict(_image_bytes=preview[0], ts=preview[1], objects=[], ocr='')]
+                                raw = preview[0]
+                                if isinstance(raw, RawImage):
+                                    raw = await asyncio.to_thread(raw.jpeg)
+                                model_frames = [dict(_image_bytes=raw, ts=preview[1], objects=[], ocr='')]
                                 hits = []
                     except Exception:
                         log.exception(
