@@ -76,6 +76,8 @@
     refs.chips.replaceChildren();
     if (user.sos) refs.chips.append(node('span', 'SOS', 'chip chip-sos'));
     refs.chips.append(node('span', user.online ? (user.camera_live ? 'Camera live' : 'Online') : 'Offline', user.online ? 'chip chip-online' : 'chip chip-offline'));
+    if (user.transport) refs.chips.append(node('span', user.transport, 'chip'));
+    if (user.stream_state) refs.chips.append(node('span', user.stream_state, 'chip'));
     if (!user.paired) refs.chips.append(node('span', 'Browser', 'chip'));
     // Finite snapshots reuse the protected server cache. Only the selected
     // large dashboard preview keeps a persistent MJPEG connection.

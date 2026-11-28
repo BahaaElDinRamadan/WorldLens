@@ -61,6 +61,7 @@ public class MainActivity extends Activity {
     private ScheduledFuture<?> alertTask;
     private CheckBox alertSwitch, autoLanguage, showPreview;
     private long lastAlert;
+    private volatile String cameraTransport = "disconnected";
     private volatile CameraStream stream; // Created and closed on the capture executor.
     private String device;
     private String lastAnswer = "";
@@ -597,6 +598,7 @@ public class MainActivity extends Activity {
         linkChip.setVisibility(View.VISIBLE);
         linkChip.setText(ok ? local("● Connected", "● Connecté", "● متصل")
                 : local("○ Reconnecting…", "○ Reconnexion…", "○ جارٍ إعادة الاتصال…"));
+        if (stream != null) linkChip.setText(linkChip.getText() + " | Video: " + cameraTransport);
         linkChip.setTextColor(ok ? c.ok : c.warn);
         linkChip.setBackground(rounded(c.surface, ok ? c.ok : c.warn, 20));
     }
@@ -789,7 +791,7 @@ public class MainActivity extends Activity {
         capture.execute(() -> {
             boolean reachable = session.locate();
             try {
-                CameraStream camera = new CameraStream(getApplicationContext(), message -> {});
+                CameraStream camera = new CameraStream(getApplicationContext(), message -> runOnUiThread(() -> { if (api == session) { cameraTransport = message; if (linkOk != null) paintLink(linkOk); } }));
                 stream = camera;
                 camera.start(session, device, cameraLink(session), location);
                 runOnUiThread(() -> { if (generation == current) running(session, reachable); });

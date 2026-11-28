@@ -12,6 +12,7 @@ import os
 import secrets
 import time
 import uuid
+from weakref import WeakValueDictionary
 from typing import Literal
 from urllib.parse import urlparse
 
@@ -32,6 +33,7 @@ from .obstacles import HAZARD_PRIORITY
 from .depth import reliable_objects, CLOSEST_Q, DepthEstimator, wants_distance, select_objects, distance_reply, CENTER_Q, wants_door_state, door_reply, DOOR_LABELS, DOOR_CHECK_PROMPT, combine_door, door_state_reply
 from .privacy import get_privacy, FacePrivacy, PrivacyError, ProtectedImage
 from .preview import LivePreview, RawImage
+from .streaming import IncomingRate, frame_metadata, validate_metadata
 from .clocks import wants_clock
 from .assistant import Assistant, SAFETY_Q, IDENTITY_Q, UNCERTAIN, policy_reply, wants_text, _request_vision as request_vision
 from . import imaging, retrieval, guidance
@@ -87,6 +89,10 @@ class Offer(BaseModel):
     device: str = Field(pattern=DEVICE_PATTERN)
     sdp: str = Field(min_length=1,max_length=100000)
     type: Literal['offer']
+    session: str | None = Field(default=None, pattern=r'^[a-f0-9]{32}$')
+    previous: str | None = Field(default=None, pattern=r'^[a-f0-9]{32}$')
+    owner: str | None = Field(default=None, pattern=r'^[a-f0-9]{32}$')
+    sequence: int | None = Field(default=None, ge=1, le=2**63-1)
 
 class Question(BaseModel):
     device: str = Field(pattern=DEVICE_PATTERN)
@@ -161,6 +167,12 @@ class Service:
         self.devices = {}
         self.peers = {}
         self.usb_sessions = {}
+        self.rtc_sessions = {}
+        self.camera_claims = {}
+        self.camera_locks = WeakValueDictionary()
+        self.peer_tasks = {}
+        self.incoming_rates = {}
+        self.network_samples = {}
         self.receive_tasks = set()
         self.queue = asyncio.Queue(maxsize=MAX_ACTIVE_DEVICES)
         self.pending = set()
@@ -190,6 +202,71 @@ class Service:
 
     def status(self, device):
         return self.devices.setdefault(device, {'state':'idle','received':0,'saved':0,'dropped':0,'last_seen':0,'quality':'waiting','analysis_ms':None})
+
+    def camera_lock(self, device):
+        return self.camera_locks.setdefault(device, asyncio.Lock())
+
+    def camera_session(self, device):
+        return self.rtc_sessions.get(device) or self.usb_sessions.get(device)
+
+    def check_previous(self, device, previous, owner=None, sequence=None):
+        if (owner is None) != (sequence is None):
+            raise HTTPException(422, 'Camera owner and attempt sequence must be supplied together.')
+        current = self.camera_session(device)
+        claim = self.camera_claims.get(device)
+        if owner and claim and claim[0] == owner:
+            if sequence <= claim[1]:
+                raise HTTPException(409, 'Obsolete camera attempt was superseded.')
+            # A timed-out POST may or may not have arrived. A newer attempt by
+            # this same capture owner can safely replace either resulting lease.
+            return
+        if previous and ((current and previous != current) or (owner and claim and owner != claim[0])):
+            raise HTTPException(409, 'Camera ownership changed. Stop and restart this camera.')
+
+    def received_frame(self, device, now, size=0):
+        st = self.status(device)
+        st.update(state='live', last_seen=now, received=st['received']+1)
+        self.incoming_rates.setdefault(device, IncomingRate()).add(size)
+
+    async def stream_diagnostics(self, device):
+        st = self.status(device)
+        now = time.time()
+        age = max(0, now-st['last_seen']) if st.get('received') and st.get('last_seen') else None
+        cached = self.shared_latest.get(device)
+        result = dict(self.incoming_rates.get(device, IncomingRate()).diagnostics(),
+                      transport=st.get('transport', 'disconnected'),
+                      connection=('reconnecting' if st['state'] in ('connecting', 'disconnected') else
+                                  'disconnected' if st['state'] in ('idle', 'stopped', 'failed', 'closed') else
+                                  'stale' if age is None or age > 5 else 'live'),
+                      incoming_frame_age_ms=None if age is None else round(age*1000, 1),
+                      protected_frame_age_ms=None if not cached else round(max(0, now-cached[1])*1000, 1),
+                      bitrate_bps=None, packet_loss_percent=None, jitter_ms=None,
+                      end_to_end_latency_ms=None)
+        pc = self.peers.get(device)
+        if pc:
+            report = await pc.getStats()
+            inbound = [v for v in report.values() if v.type == 'inbound-rtp' and v.kind == 'video']
+            if inbound:
+                received, lost = sum(v.packetsReceived for v in inbound), sum(max(0, v.packetsLost) for v in inbound)
+                result.update(packets_received=received, packets_lost=lost,
+                              packet_loss_percent=round(100*lost/(received+lost), 2) if received+lost else 0,
+                              packet_loss_scope='session cumulative',
+                              jitter_ms=round(max(v.jitter for v in inbound)/90, 2))
+            transports = [v for v in report.values() if v.type == 'transport']
+            if transports:
+                total = sum(v.bytesReceived for v in transports)
+                tick = time.monotonic()
+                prior = self.network_samples.get(device)
+                result['bitrate_bps'] = prior[2] if prior else None
+                if prior and tick-prior[0] >= .25:
+                    result['bitrate_bps'] = round(max(0, total-prior[1])*8/(tick-prior[0]))
+                if not prior or tick-prior[0] >= .25:
+                    self.network_samples[device] = tick, total, result['bitrate_bps']
+                result['bitrate_scope'] = 'peer transport, including protocol overhead'
+        elif st.get('transport') == 'HTTP fallback':
+            result['bitrate_bps'] = result['http_bitrate_bps']
+            result['bitrate_scope'] = 'JPEG request payload'
+        return result
 
     def current_detection_snapshot(self, device, now=None):
         now = time.time() if now is None else now
@@ -269,6 +346,8 @@ class Service:
         f = {'id':frame_id,'device':device,'ts':ts,'path':str(path),'ocr':ocr,'objects':objects,
              'quality':round(quality,2),'brightness':round(brightness,2),'enhanced':enhanced,
              'text':text,'embedding':embedding,'source':source,'_image':processed}
+        if image.info.get('worldlens_frame'):
+            f['capture'] = dict(image.info['worldlens_frame'])
         self.previous[device] = sig
         self.saved_at[device] = ts
         return f
@@ -567,10 +646,12 @@ class Service:
                 if expires<now:
                     self.sessions.pop(key,None)
             for device, st in list(self.devices.items()):
-                if device in self.usb_sessions and now-st['last_seen'] > 15:
+                activity = max(st.get('last_seen', 0), st.get('session_started_at', 0))
+                if device in self.usb_sessions and now-activity > 15:
                     await self.stop_peer(device)
-                if device not in self.peers and now-st['last_seen']>self.settings.keep_minutes*60:
+                if device not in self.peers and device not in self.usb_sessions and now-max(activity, st.get('heartbeat', 0))>self.settings.keep_minutes*60:
                     self.devices.pop(device,None)
+                    self.camera_claims.pop(device, None)
                     self.preview_conditions.pop(device, None)
                     self.previous.pop(device,None)
                     self.saved_at.pop(device,None)
@@ -605,7 +686,9 @@ class Service:
             if received_at - preview.sampled_at >= 1 and self.ready:
                 preview.sampled_at = received_at
                 try:
-                    self.sample(device, image, received_at)
+                    capture = image.info.get('worldlens_frame', {})
+                    pose = (capture['heading'], capture['session']) if capture.get('heading') is not None else None
+                    self.sample(device, image, received_at, pose)
                 except Exception:
                     log.exception('Analysis sample enqueue failed for device %s.', device)
 
@@ -675,10 +758,19 @@ class Service:
                 if self.peers.get(device) is not pc:
                     break
                 now = time.time()
-                st.update(state='live', last_seen=now)
+                self.received_frame(device, now)
                 st.pop('stream_error', None)
-                st['received'] += 1
-                preview.submit_frame(frame, now)
+                metadata = frame_metadata(frame, self.rtc_sessions.get(device))
+                if metadata:
+                    st['capture'] = metadata
+                    st['metadata_received'] = st.get('metadata_received', 0)+1
+                    st['heading'] = metadata.get('heading')
+                    self.set_location(device, metadata.get('lat'), metadata.get('lon'), metadata.get('acc'), metadata.get('fix_age', 0))
+                elif self.rtc_sessions.get(device):
+                    st.pop('capture', None)
+                    st.pop('heading', None)
+                    st['metadata_missing'] = st.get('metadata_missing', 0)+1
+                preview.submit_frame(frame, now, metadata)
         except MediaStreamError:
             if self.peers.get(device) is pc:
                 st['stream_error'] = 'Video track ended.'
@@ -696,7 +788,12 @@ class Service:
                 self.latest.pop(device, None)
                 self.shared_latest.pop(device, None)
 
-    async def stop_peer(self, device):
+    async def stop_peer(self, device, expected=None):
+        if expected is not None and expected is not self.peers.get(device) and expected != self.camera_session(device):
+            return
+        self.rtc_sessions.pop(device, None)
+        self.incoming_rates.pop(device, None)
+        self.network_samples.pop(device, None)
         self.shared_latest.pop(device, None)
         self.depth_frames.pop(device, None)
         self.depth_history.pop(device, None)
@@ -713,13 +810,20 @@ class Service:
         self.saved_at.pop(device, None)
         pc = self.peers.pop(device,None)
         preview = self.previews.pop(device, None)
+        if device in self.devices:
+            self.devices[device].update(state='stopped', transport='disconnected', preview_at=None)
+            self.devices[device].pop('capture', None)
+        self.latest.pop(device,None)
+        tasks = self.peer_tasks.pop(pc, set()) if pc else set()
+        tasks = [task for task in tasks if task is not asyncio.current_task()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         if preview:
             await preview.close()
         if pc:
             await pc.close()
-        if device in self.devices:
-            self.devices[device]['state'] = 'stopped'
-        self.latest.pop(device,None)
 
 
 def public_frame(f):
@@ -952,7 +1056,9 @@ def create_app(settings=None):
             and now-st.get('last_seen', 0) <= 5
             for st in service.devices.values()
         )
-        return {'ready':service.ready,'depth':service.depth.status,'analysis':dict(service.analyzer.status, privacy=service.privacy.status),'depth_diagnostics':dict(service.depth.diagnostics),'answer_mode':service.assistant.configuration(), 'detailed_vision':bool(service.settings.detail_model),
+        stream_keys = [k for k in service.devices if who.admin or k == who.device]
+        stream_stats = dict(zip(stream_keys, await asyncio.gather(*(service.stream_diagnostics(k) for k in stream_keys))))
+        return {'server_time': now, 'ready':service.ready,'depth':service.depth.status,'analysis':dict(service.analyzer.status, privacy=service.privacy.status),'depth_diagnostics':dict(service.depth.diagnostics),'answer_mode':service.assistant.configuration(), 'detailed_vision':bool(service.settings.detail_model),
                 'retention_minutes':service.settings.keep_minutes,
                 'queue_size':service.queue.qsize(),
                 'processing': {
@@ -962,7 +1068,7 @@ def create_app(settings=None):
                     'active_devices': active_devices,
                     'device_limit': MAX_ACTIVE_DEVICES,
                 },
-                'devices':{k:dict(v, preview=service.preview_diagnostics(k)) for k,v in service.devices.items() if who.admin or k == who.device}}
+                'devices':{k:dict(v, preview=service.preview_diagnostics(k), stream=stream_stats.get(k, {})) for k,v in service.devices.items() if who.admin or k == who.device}}
 
     @api.get('/devices/{device}/assistance')
     async def assistance(device: str, lang: Literal['en','fr','ar']='en', who: Principal = Depends(auth)):
@@ -1056,21 +1162,30 @@ def create_app(settings=None):
         return [r for r in records.values() if who.admin or r['device'] == who.device]
 
     @api.post('/usb/start')
-    async def usb_start(device: str = Query(pattern=DEVICE_PATTERN), who: Principal = Depends(auth)):
+    async def usb_start(device: str = Query(pattern=DEVICE_PATTERN),
+                        session: str | None = Query(default=None, pattern=r'^[a-f0-9]{32}$'),
+                        previous: str | None = Query(default=None, pattern=r'^[a-f0-9]{32}$'),
+                        owner: str | None = Query(default=None, pattern=r'^[a-f0-9]{32}$'),
+                        sequence: int | None = Query(default=None, ge=1, le=2**63-1),
+                        who: Principal = Depends(auth)):
         own(who, device)
-        if len(service.peers) + len(service.usb_sessions) >= MAX_ACTIVE_DEVICES and device not in service.peers and device not in service.usb_sessions:
-            raise HTTPException(429, f'Demo limit: {MAX_ACTIVE_DEVICES} devices.')
-        await service.stop_peer(device)
-        session = uuid.uuid4().hex
-        service.usb_sessions[device] = session
-        service.status(device).update(state='connecting', last_seen=time.time(), sampled_at=0)
-        return {'session': session}
+        async with service.camera_lock(device):
+            service.check_previous(device, previous, owner, sequence)
+            if len(service.peers) + len(service.usb_sessions) >= MAX_ACTIVE_DEVICES and not service.camera_session(device):
+                raise HTTPException(429, f'Demo limit: {MAX_ACTIVE_DEVICES} devices.')
+            await service.stop_peer(device)
+            session = session or uuid.uuid4().hex
+            service.usb_sessions[device] = session
+            service.camera_claims[device] = (owner or session, sequence or 0)
+            service.incoming_rates[device] = IncomingRate()
+            service.status(device).update(state='connecting', transport='HTTP fallback', last_seen=0, sampled_at=0, session_started_at=time.time())
+            return {'session': session}
 
     @api.post('/usb/stop')
     async def usb_stop(device: str = Query(pattern=DEVICE_PATTERN), session: str = Query(pattern=r'^[a-f0-9]{32}$'), who: Principal = Depends(auth)):
         own(who, device)
         if service.usb_sessions.get(device) == session:
-            await service.stop_peer(device)
+            await service.stop_peer(device, expected=session)
         return {'ok': True}
 
     @api.post('/usb/frame')
@@ -1078,7 +1193,9 @@ def create_app(settings=None):
                         session: str = Query(pattern=r'^[a-f0-9]{32}$'), rotation: int = 0, heading: float | None = Query(default=None, ge=-180, le=180),
                         lat: float | None = Query(default=None, ge=-90, le=90), lon: float | None = Query(default=None, ge=-180, le=180),
                         acc: float | None = Query(default=None, ge=0, le=100_000), fix_age: float = Query(default=0, ge=0, le=600),
-                        battery: int | None = Query(default=None, ge=0, le=100), who: Principal = Depends(auth)):
+                        battery: int | None = Query(default=None, ge=0, le=100),
+                        frame_id: int | None = Query(default=None, ge=0, le=2**63-1), capture_ms: int | None = Query(default=None, ge=0, le=2**63-1),
+                        capture_mono_ns: int | None = Query(default=None, ge=0, le=2**63-1), who: Principal = Depends(auth)):
         own(who, device)
         if service.usb_sessions.get(device) != session:
             raise HTTPException(409, 'Camera session ended. Reconnect the camera.')
@@ -1110,11 +1227,17 @@ def create_app(settings=None):
             raise HTTPException(409, 'Camera session ended.')
         now = time.time()
         st = service.status(device)
-        st.update(state='live', last_seen=now, received=st['received']+1)
+        service.received_frame(device, now, len(raw))
         st['heading'] = heading
         service.set_location(device, lat, lon, acc, fix_age)
         if battery is not None:
             st['battery'] = battery
+        if frame_id is not None and capture_ms is not None and capture_mono_ns is not None:
+            metadata = dict(session=session, frame_id=frame_id, capture_ms=capture_ms,
+                            capture_mono_ns=capture_mono_ns, rotation=rotation, pixels_upright=True)
+            metadata.update({k:v for k,v in dict(heading=heading, lat=lat, lon=lon, acc=acc, fix_age=fix_age).items() if v is not None})
+            image.info['worldlens_frame'] = validate_metadata(metadata, session)
+            st['capture'] = image.info['worldlens_frame']
         service.latest[device] = jpeg, now
         service.live_preview(device).submit_image(image, now)
         if now-st['sampled_at'] >= 1:
@@ -1125,43 +1248,89 @@ def create_app(settings=None):
     @api.post('/rtc/offer')
     async def offer(data: Offer, who: Principal = Depends(auth)):
         own(who, data.device)
-        if len(service.peers)+len(service.usb_sessions)>=MAX_ACTIVE_DEVICES and data.device not in service.peers and data.device not in service.usb_sessions:
-            raise HTTPException(429,f'Demo limit: {MAX_ACTIVE_DEVICES} devices.')
-        await service.stop_peer(data.device)
-        ice = [RTCIceServer(**x) for x in service.settings.ice_servers]
-        pc = RTCPeerConnection(RTCConfiguration(iceServers=ice))
-        service.peers[data.device] = pc
-        service.status(data.device)['state'] = 'connecting'
-
-        @pc.on('track')
-        def on_track(track):
-            if track.kind=='video':
-                task = asyncio.create_task(service.receive(data.device,track,pc))
-                service.receive_tasks.add(task)
-                task.add_done_callback(service.receive_tasks.discard)
-
-        @pc.on('connectionstatechange')
-        async def on_state():
-            if service.peers.get(data.device) is pc:
-                service.status(data.device)['state'] = pc.connectionState
-                if pc.connectionState in ('failed','closed'):
-                    await service.stop_peer(data.device)
-
-        try:
-            await pc.setRemoteDescription(RTCSessionDescription(sdp=data.sdp,type=data.type))
-            await pc.setLocalDescription(await pc.createAnswer())
-        except Exception as e:
+        async with service.camera_lock(data.device):
+            service.check_previous(data.device, data.previous, data.owner, data.sequence)
+            if len(service.peers)+len(service.usb_sessions)>=MAX_ACTIVE_DEVICES and data.device not in service.peers and data.device not in service.usb_sessions:
+                raise HTTPException(429, f'Demo limit: {MAX_ACTIVE_DEVICES} devices.')
             await service.stop_peer(data.device)
-            raise HTTPException(400,'Invalid or unsupported WebRTC offer.') from e
+            ice = [RTCIceServer(**x) for x in service.settings.ice_servers]
+            pc = RTCPeerConnection(RTCConfiguration(iceServers=ice))
+            service.peers[data.device] = pc
+            service.rtc_sessions[data.device] = data.session or uuid.uuid4().hex
+            service.camera_claims[data.device] = (data.owner or service.rtc_sessions[data.device], data.sequence or 0)
+            service.incoming_rates[data.device] = IncomingRate()
+            service.status(data.device).update(state='connecting', transport='WebRTC', last_seen=0, session_started_at=time.time(), metadata_received=0, metadata_missing=0)
+            service.peer_tasks[pc] = set()
+            video_started = False
 
-        async def expire_unconnected():
-            await asyncio.sleep(25)
-            if service.peers.get(data.device) is pc and pc.connectionState!='connected':
-                await service.stop_peer(data.device)
-        task = asyncio.create_task(expire_unconnected())
-        service.receive_tasks.add(task)
-        task.add_done_callback(service.receive_tasks.discard)
-        return {'sdp':pc.localDescription.sdp,'type':pc.localDescription.type}
+            @pc.on('track')
+            def on_track(track):
+                nonlocal video_started
+                if track.kind == 'video' and not video_started:
+                    video_started = True
+                    task = asyncio.create_task(service.receive(data.device, track, pc))
+                    service.receive_tasks.add(task)
+                    service.peer_tasks[pc].add(task)
+                    task.add_done_callback(service.receive_tasks.discard)
+                else:
+                    track.stop()
+
+            @pc.on('connectionstatechange')
+            async def on_state():
+                if service.peers.get(data.device) is pc:
+                    service.status(data.device)['state'] = pc.connectionState
+                    if pc.connectionState in ('failed', 'closed'):
+                        await service.stop_peer(data.device, expected=pc)
+
+            try:
+                await asyncio.wait_for(pc.setRemoteDescription(RTCSessionDescription(sdp=data.sdp, type=data.type)), 10)
+                await asyncio.wait_for(pc.setLocalDescription(await pc.createAnswer()), 15)
+                if not video_started:
+                    raise ValueError('A video track is required')
+                if service.peers.get(data.device) is not pc:
+                    raise HTTPException(409, 'Camera offer was superseded.')
+            except BaseException as e:
+                await service.stop_peer(data.device, expected=pc)
+                if isinstance(e, (asyncio.CancelledError, HTTPException)):
+                    raise
+                raise HTTPException(400, 'Invalid or unsupported WebRTC offer.') from e
+
+            connected_since = time.time()
+            async def expire_unconnected():
+                # Also expire a connected peer whose sender/track silently stops.
+                while service.peers.get(data.device) is pc:
+                    await asyncio.sleep(5)
+                    st = service.status(data.device)
+                    if time.time()-(st.get('last_seen') or connected_since) > 20:
+                        await service.stop_peer(data.device, expected=pc)
+                        return
+            task = asyncio.create_task(expire_unconnected())
+            service.receive_tasks.add(task)
+            service.peer_tasks[pc].add(task)
+            task.add_done_callback(service.receive_tasks.discard)
+            result = {'sdp': pc.localDescription.sdp, 'type': pc.localDescription.type}
+            # Keep the existing browser/aiortc answer schema intact.
+            if data.session:
+                result['session'] = data.session
+            return result
+
+    @api.get('/rtc/session')
+    async def rtc_session(device: str = Query(pattern=DEVICE_PATTERN),
+                          session: str = Query(pattern=r'^[a-f0-9]{32}$'), who: Principal = Depends(auth)):
+        own(who, device)
+        if service.rtc_sessions.get(device) != session:
+            raise HTTPException(409, 'Camera session ended or was replaced.')
+        return dict(received=service.status(device)['received'], saved=service.status(device)['saved'],
+                    metadata_received=service.status(device).get('metadata_received', 0),
+                    stream=await service.stream_diagnostics(device))
+
+    @api.post('/rtc/stop')
+    async def rtc_stop(device: str = Query(pattern=DEVICE_PATTERN),
+                       session: str = Query(pattern=r'^[a-f0-9]{32}$'), who: Principal = Depends(auth)):
+        own(who, device)
+        if service.rtc_sessions.get(device) == session:
+            await service.stop_peer(device, expected=session)
+        return {'ok': True}
 
     @api.post('/devices/{device}/stop')
     async def stop(device: str, who: Principal = Depends(auth)):
@@ -1182,7 +1351,7 @@ def create_app(settings=None):
         # Finite response from the same already protected in-memory cache.
         # No per-viewer filtering, JPEG encoding, database access, or frame wait.
         return Response(jpeg, media_type='image/jpeg',
-                        headers={'X-Frame-Received-At': f'{received_at:.6f}'})
+                        headers={'X-Frame-Received-At': f'{received_at:.6f}', 'X-Frame-Age-Ms': f'{max(0, time.time()-received_at)*1000:.2f}'})
 
     @api.get('/devices/{device}/preview')
     async def preview(device: str, request: Request, who: Principal = Depends(auth)):
@@ -1222,7 +1391,7 @@ def create_app(settings=None):
                     # One immutable cached JPEG, shared by all viewers. A slow
                     # socket resumes with the newest cache entry, never a queue.
                     yield (b'--frame\r\nContent-Type: image/jpeg\r\n'
-                           + f'X-Frame-Received-At: {pair[1]:.6f}\r\n\r\n'.encode()
+                           + f'Content-Length: {len(pair[0])}\r\nX-Frame-Received-At: {pair[1]:.6f}\r\nX-Frame-Age-Ms: {max(0, now-pair[1])*1000:.2f}\r\n\r\n'.encode()
                            + pair[0] + b'\r\n')
         return StreamingResponse(stream(), media_type='multipart/x-mixed-replace; boundary=frame')
 
@@ -1579,6 +1748,8 @@ def create_app(settings=None):
                 'device': device, 'name': record.get('name') or device, 'paired': device in paired,
                 'platform': record.get('platform', 'browser' if device not in paired else ''),
                 'paired_at': record.get('created'), 'last_seen': max(record.get('last_seen') or 0, st.get('last_seen', 0), st.get('heartbeat', 0)) or None,
+                'transport': st.get('transport', 'disconnected'),
+                'stream_state': 'live' if camera_live else 'stale' if st.get('state') in ('live', 'connected') else 'reconnecting' if st.get('state') in ('connecting', 'disconnected') else 'disconnected',
                 'online': online, 'camera_live': camera_live, 'battery': st.get('battery'), 'charging': st.get('charging'),
                 'network': st.get('network'), 'location': st.get('location'), 'sos': st.get('sos'),
                 'frames': counts.get(device, {}).get('frames', 0), 'received': st.get('received', 0),

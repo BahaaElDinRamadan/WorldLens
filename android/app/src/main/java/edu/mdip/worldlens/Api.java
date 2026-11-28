@@ -93,7 +93,7 @@ final class Api {
         try {
             c.setInstanceFollowRedirects(false);
             c.setConnectTimeout(6000);
-            c.setReadTimeout("image/jpeg".equals(contentType) ? 4000 : (path.equals("ask") ? 70000 : path.startsWith("transcribe") ? 60000 : 10000));
+            c.setReadTimeout("image/jpeg".equals(contentType) ? 4000 : (path.startsWith("rtc/offer") ? 30000 : path.equals("ask") ? 70000 : path.startsWith("transcribe") ? 60000 : 10000));
             if (!token.isEmpty()) c.setRequestProperty("Authorization", "Bearer " + token);
             if (method != null) c.setRequestMethod(method);
             if (body != null) {

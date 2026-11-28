@@ -1,5 +1,6 @@
 """Latest-frame live preview. No model analysis, persistence, or HTTP work runs here."""
 import asyncio
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import io
@@ -108,6 +109,8 @@ class LivePreview:
         self.sampled_at = 0
         self.converted = 0
         self.published = 0
+        self.publish_times = deque(maxlen=360)
+        self.started_at = time.monotonic()
         self.convert_ms = 0
         self.filter_ms = 0
         self.age_ms = 0
@@ -130,9 +133,9 @@ class LivePreview:
         image.thumbnail((960, 720))
         return image
 
-    def submit_frame(self, frame, received_at):
+    def submit_frame(self, frame, received_at, metadata=None):
         if not self.closed:
-            self.frames.put((frame, received_at, time.monotonic()))
+            self.frames.put((frame, received_at, time.monotonic(), metadata))
 
     def submit_image(self, image, received_at):
         # Native JPEG uploads are already decoded; do not copy or decode again.
@@ -142,12 +145,16 @@ class LivePreview:
     async def _convert(self):
         loop = asyncio.get_running_loop()
         while True:
-            frame, received_at, arrived = await self.frames.take()
+            frame, received_at, arrived, metadata = await self.frames.take()
             try:
                 started = time.perf_counter()
                 image = await loop.run_in_executor(self.convert_executor, self.to_image, frame)
                 if self.closed:
                     return
+                if metadata:
+                    if not metadata.get('pixels_upright') and metadata.get('rotation'):
+                        image = image.rotate(-metadata['rotation'], expand=True)
+                    image.info['worldlens_frame'] = metadata
                 self.convert_ms = (time.perf_counter() - started) * 1000
                 self.converted += 1
                 self.images.put((image, received_at, arrived))
@@ -186,13 +193,19 @@ class LivePreview:
                     raise PrivacyError('Unverified preview image')
                 self.age_ms = (time.monotonic() - arrived) * 1000
                 self.published += 1
+                self.publish_times.append(time.monotonic())
                 await self.on_protected(protected, received_at)
             except Exception:
                 self.quality = 'error'
                 await self.on_error()
 
     def diagnostics(self):
+        now = time.monotonic()
+        while self.publish_times and now-self.publish_times[0] > 3:
+            self.publish_times.popleft()
+        duration = min(3, now-self.started_at)
         return {
+            'published_fps': round(len(self.publish_times)/duration, 2) if duration >= .25 else 0,
             'converted': self.converted,
             'published': self.published,
             'conversion_pending': int(self.frames.value is not None),

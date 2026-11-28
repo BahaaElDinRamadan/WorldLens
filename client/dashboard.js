@@ -1,7 +1,30 @@
 'use strict';
-let active=false,timer=null,refreshing=false,previewDevice='',frameSignature='',historySignature='',lastQuestions=[];
+let active=false,timer=null,refreshing=false,frameSignature='',historySignature='',lastQuestions=[];
 let manualSelection = false;
 let openedDevice = '';
+function showPreviewDiagnostics(info){
+  const fps=info.display_fps.toFixed(1);
+  const decode=Number.isFinite(info.decode_ms)?`${info.decode_ms} ms image decode/load`:'image decode pending';
+  const roundTrip=Number.isFinite(info.snapshot_http_rtt_ms)?` | snapshot HTTP round trip ${info.snapshot_http_rtt_ms} ms`:'';
+  $('previewDiagnostics').textContent=`Dashboard: ${info.mode} | ${fps} FPS loaded | ${decode}${roundTrip}. Sensor-to-screen latency is not measured.`;
+}
+const protectedPreview=new window.WorldLensProtectedPreview($('liveImage'),showPreviewDiagnostics);
+function streamingDiagnostics(st){
+  const stream=st.stream||{},p=st.preview||{};
+  const number=(value,unit)=>Number.isFinite(value)?`${value.toFixed(1)} ${unit}`:'unavailable';
+  const fields=[`Incoming: ${stream.transport||'disconnected'} (${stream.connection||st.state||'disconnected'})`,
+    `received ${number(stream.received_fps,'FPS')}`,`protected ${number(p.published_fps,'FPS')}`,
+    `incoming frame age ${number(stream.incoming_frame_age_ms,'ms')}`,
+    `protected frame age ${number(stream.protected_frame_age_ms,'ms')}`,
+    `receive-to-publish ${number(p.receive_to_publish_ms,'ms')}`,
+    `bitrate ${Number.isFinite(stream.bitrate_bps)?(stream.bitrate_bps/1000).toFixed(0)+' kbps':'unavailable'}`,
+    `packet loss ${number(stream.packet_loss_percent,'%')} (session)`, `jitter ${number(stream.jitter_ms,'ms')}`];
+  if(stream.bitrate_scope)fields.push(`bitrate scope: ${stream.bitrate_scope}`);
+  if(['blur','exposure','error'].includes(p.quality))fields.push(`Poor image quality: ${p.quality}; affected frames withheld`);
+  if(stream.protected_frame_age_ms>5000)fields.push('STALE protected preview');
+  $('streamDiagnostics').textContent=fields.join(' | ');
+}
+
 function isLive(st) {
   return st?.state === 'live' && Date.now()/1000 - st.last_seen < 5;
 }
@@ -98,15 +121,19 @@ async function refresh(){
     $('savedCount').textContent=d.frames||0;$('analysisTime').textContent=st.analysis_ms==null?'—':(st.analysis_ms/1000).toFixed(1)+'s';$('qualityState').textContent=st.quality||'—';
     showLiveDetections(st,live,status.analysis.objects);
     showLocation(st.location);
-    $('liveChip').textContent=st.privacy==='blocked'?'Image privacy blocked':live?'Filtered preview · '+device():'No active stream';
-    if(live){if(previewDevice!==device()){previewDevice=device();$('liveImage').src=`/api/devices/${device()}/preview?t=${Date.now()}`;}$('liveImage').hidden=false;$('liveEmpty').hidden=true;}
-    else {previewDevice='';$('liveImage').removeAttribute('src');$('liveImage').hidden=true;$('liveEmpty').hidden=false;}
+    streamingDiagnostics(st);
+    $('liveChip').textContent=st.privacy==='blocked'?'Image privacy blocked':
+      `${st.stream?.connection|| (live?'live':'disconnected')} | ${st.stream?.transport||st.transport||'disconnected'}`;
+    const protectedAge=st.stream?.protected_frame_age_ms;
+    const display=live && st.privacy!=='blocked' && Number.isFinite(protectedAge) && protectedAge<=5000;
+    protectedPreview.select(display?device():'');
+    showPreviewDiagnostics(protectedPreview.diagnostics());
+    $('liveImage').hidden=!display;$('liveEmpty').hidden=display;
     $('dashboardStatus').textContent=`${status.ready?'Ready':'Loading models'} · Search: ${status.analysis.search} · ${status.answer_mode} · ${status.processing.active_devices}/${status.processing.device_limit} active · detection queue ${status.processing.queue_size}/${status.processing.queue_capacity}`;
     $('retentionNote').textContent=`Frames and questions expire after ${status.retention_minutes} minutes. Downloaded dataset files remain on disk until you remove them.`;
   }catch(e){$('dashboardStatus').textContent=e.message;}
   finally{refreshing=false;}
 }
-$('liveImage').onerror=()=>{previewDevice='';};
 $('filterForm').onsubmit=e=>{e.preventDefault();frameSignature='';refresh();};
 $('deviceSelect').onchange=()=>{manualSelection=true;frameSignature='';historySignature='';refresh();};
 $('dashboardAsk').onsubmit=async e=>{
@@ -129,11 +156,12 @@ $('exportHistory').onclick=()=>{
   const blob=new Blob([JSON.stringify({device:device(),exported_at:new Date().toISOString(),questions:lastQuestions},null,2)],{type:'application/json'});
   const a=node('a');a.href=URL.createObjectURL(blob);a.download=`${device()}-questions.json`;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
 };
-window.addEventListener('authlost',()=>{active=false;clearInterval(timer);$('liveImage').removeAttribute('src');if(window.stopUsers)window.stopUsers();});
+window.addEventListener('authlost',()=>{active=false;clearInterval(timer);protectedPreview.stop();if(window.stopUsers)window.stopUsers();});
 /** Called from the Users panel: show one user's stream, map, timeline and questions below. */
 window.openDevice=async device=>{
   openedDevice=device;manualSelection=true;frameSignature='';historySignature='';
   if(![...$('deviceSelect').options].some(o=>o.value===device)){const o=node('option',device);o.value=device;$('deviceSelect').append(o);}
   $('deviceSelect').value=device;await refresh();$('explorer').scrollIntoView({behavior:'smooth'});
 };
+window.addEventListener('pagehide',()=>{active=false;clearInterval(timer);protectedPreview.stop();window.stopUsers?.();});
 initialize(async()=>{active=true;await refresh();clearInterval(timer);timer=setInterval(refresh,4000);if(window.startUsers)window.startUsers();});

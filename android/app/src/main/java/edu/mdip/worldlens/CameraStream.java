@@ -14,6 +14,8 @@ final class CameraStream implements AutoCloseable {
     private PeerConnectionFactory factory;
     private EglBase egl;
     private SurfaceTextureHelper helper;
+    private FrameMetadataEncoder metadataEncoder;
+    private boolean closed;
 
     CameraStream(Context context, Consumer<String> status) {
         this.context = context;
@@ -23,8 +25,9 @@ final class CameraStream implements AutoCloseable {
     void start(Api api, String device, CameraPreview.Link link, LocationTracker location) throws Exception {
         PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context).createInitializationOptions());
         egl = EglBase.create();
+        metadataEncoder = new FrameMetadataEncoder(new DefaultVideoEncoderFactory(egl.getEglBaseContext(), true, true));
         factory = PeerConnectionFactory.builder()
-                .setVideoEncoderFactory(new DefaultVideoEncoderFactory(egl.getEglBaseContext(), true, true))
+                .setVideoEncoderFactory(metadataEncoder)
                 .setVideoDecoderFactory(new DefaultVideoDecoderFactory(egl.getEglBaseContext())).createPeerConnectionFactory();
         Camera2Enumerator cameras = new Camera2Enumerator(context);
         String[] names = cameras.getDeviceNames();
@@ -33,11 +36,11 @@ final class CameraStream implements AutoCloseable {
         for (String name : names) if (cameras.isBackFacing(name)) { selected = name; break; }
         camera = cameras.createCapturer(selected, null);
         helper = SurfaceTextureHelper.create("Camera capture", egl.getEglBaseContext());
-        source = factory.createVideoSource(false);
+        source = factory.createVideoSource(false, false);
         camera.initialize(helper, context, source.getCapturerObserver());
         camera.startCapture(640, 480, 15);
         track = factory.createVideoTrack("camera", source);
-        preview = new CameraPreview(context, api, device, link, location, cameras.isBackFacing(selected));
+        preview = new CameraPreview(context, api, device, link, location, cameras.isBackFacing(selected), factory, metadataEncoder, status);
         track.addSink(preview);
     }
 
@@ -47,6 +50,8 @@ final class CameraStream implements AutoCloseable {
     synchronized void detach(VideoSink sink) { if (track != null) track.removeSink(sink); }
 
     public synchronized void close() {
+        if (closed) return;
+        closed = true;
         if (preview != null) { track.removeSink(preview); preview.close(); }
         if (camera != null) {
             try { camera.stopCapture(); } catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
