@@ -262,3 +262,19 @@ def test_new_session_has_no_invented_frame_timestamp(make_service):
             assert diagnostics['protected_frame_age_ms'] is None
             await service.stop_peer('phone')
     asyncio.run(run())
+
+
+def test_blind_gestures_and_spoken_commands_on_jvm(tmp_path):
+    """Gesture recognition and natural voice commands (TapGestures, VoiceCommands) on the JVM."""
+    import shutil
+    import subprocess
+    javac, java = shutil.which('javac'), shutil.which('java')
+    if not javac or not java:
+        pytest.skip('JDK required for the JVM harness')
+    sources = ROOT/'android/app/src/main/java/edu/mdip/worldlens'
+    subprocess.run([javac, '-encoding', 'UTF-8', '-d', str(tmp_path), str(sources/'TapGestures.java'),
+                    str(sources/'VoiceCommands.java'), str(ROOT/'tests/android/GestureHarness.java')], check=True)
+    result = subprocess.run([java, '-cp', str(tmp_path), 'edu.mdip.worldlens.GestureHarness'],
+                            capture_output=True, text=True, encoding='utf-8')
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == 'ok'

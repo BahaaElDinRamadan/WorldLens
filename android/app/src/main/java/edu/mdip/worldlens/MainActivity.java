@@ -207,7 +207,19 @@ public class MainActivity extends Activity {
         previewBox = new FrameLayout(this);
         previewBox.setVisibility(View.GONE);
         assistantPanel.addView(previewBox, new LinearLayout.LayoutParams(-1, dp(220)));
-        listen = big(primary(button("Tap to talk", v -> toggleListening())), 140, 26);
+        // Large touch area for blind users: gestures instead of finding small buttons (see onGesture).
+        // The buttons below stay for sighted testing.
+        gesturePad = new TextView(this);
+        gesturePad.setGravity(Gravity.CENTER);
+        gesturePad.setTextSize(18);
+        gesturePad.setTextColor(c.ink);
+        gesturePad.setPadding(dp(16), dp(16), dp(16), dp(16));
+        gesturePad.setBackground(rounded(c.bg, c.line, 18));
+        gestures = new TapGestures(dp(80), dp(24));
+        gesturePad.setOnTouchListener((v, e) -> onPadTouch(e));
+        gesturePad.setOnClickListener(v -> onGesture(TapGestures.Gesture.DOUBLE_TAP)); // TalkBack: double-tap = click
+        assistantPanel.addView(gesturePad, new LinearLayout.LayoutParams(-1, dp(280)));
+        listen = big(primary(button("Tap to talk", v -> toggleListening())), 72, 22);
         answer = label("");
         answer.setTextSize(22);
         answer.setTextColor(c.ink);
@@ -349,6 +361,7 @@ public class MainActivity extends Activity {
     private void applyLanguage() {
         translateControls(root);
         refreshListenButton();
+        refreshGesturePad();
         question.setHint(local("Ask about your surroundings","Posez votre question","اسأل عن محيطك"));
         code.setHint("ABCD-2345");
         int selected = mode.getSelectedItemPosition();
@@ -387,13 +400,22 @@ public class MainActivity extends Activity {
         ask();
     }
     private boolean command(String text) {
+        VoiceCommands.Command spoken = VoiceCommands.match(text);
+        if (spoken != null) {
+            Log.i(TAG, "command: " + spoken);
+            switch (spoken) {
+                case OPTIONS: speakOptions(); return true;
+                case ALERTS_OFF: setAlerts(false); return true;
+                case ALERTS_ON: setAlerts(true); return true;
+                case STOP_LISTENING: pauseListening(); return true;
+                case STOP_SPEAKING: if (talk != null) talk.reset(); scheduleListening(); return true;
+                case GESTURES: speak(gestureHelp(), lang()); return true;
+            }
+        }
         String cmd = text.toLowerCase(Locale.ROOT).replaceAll("[.!?؟]+$", "").trim();
         switch (cmd) {
             case "arrête l’enregistrement": case "arrête l'enregistrement": case "arrêter": case "وقف التسجيل": case "ايقاف التسجيل": case "stop recording": case "stop camera": case "arrête la caméra": case "اوقف التسجيل": case "إيقاف التسجيل": case "أوقف التسجيل":
                 stopRecording(); return true;
-            case "الخيارات": case "الإعدادات": case "paramètres": case "options": case "settings": case "خيارات":
-                showOptions(true);
-                speak(local("Say live camera, recent memory, search memory, alerts on or alerts off.", "Dites caméra en direct, mémoire récente, rechercher en mémoire, activer les alertes ou désactiver les alertes.", "قل الكاميرا المباشرة، الذاكرة الحديثة، البحث في الذاكرة، تشغيل التنبيهات أو إيقاف التنبيهات."), lang()); return true;
             case "fermer les options": case "إغلاق الخيارات": case "close options": showOptions(false); break;
             case "english": case "anglais": case "الإنجليزية": language.setSelection(0); break;
             case "french": case "français": case "الفرنسية": language.setSelection(1); break;
@@ -413,6 +435,91 @@ public class MainActivity extends Activity {
         speak(local("Done.","Compris.","تم."), lang());
         return true;
     }
+    // ---------- Blind-friendly controls: gestures on the large pad, natural voice commands ----------
+    private TextView gesturePad;
+    private TapGestures gestures;
+    private final Runnable settleTaps = () -> {
+        TapGestures.Gesture done = gestures.settle(SystemClock.uptimeMillis());
+        if (done != null) onGesture(done);
+    };
+    private boolean onPadTouch(android.view.MotionEvent e) {
+        switch (e.getActionMasked()) {
+            case android.view.MotionEvent.ACTION_DOWN:
+                handler.removeCallbacks(settleTaps);
+                gestures.down(e.getX(), e.getY(), e.getEventTime());
+                return true;
+            case android.view.MotionEvent.ACTION_UP:
+                TapGestures.Gesture now = gestures.up(e.getX(), e.getY(), e.getEventTime());
+                if (now != null) onGesture(now);
+                else if (gestures.waitingForTaps()) handler.postDelayed(settleTaps, TapGestures.TAP_GAP_MS + 30);
+                return true;
+            default:
+                return true;
+        }
+    }
+    private void onGesture(TapGestures.Gesture gesture) {
+        if (api == null) return;
+        Log.i(TAG, "gesture: " + gesture);
+        buzz(TICK);
+        switch (gesture) {
+            case DOUBLE_TAP:                       // listen now (also resumes after "stop listening")
+                if (talk != null) talk.reset();
+                cancelListening();
+                if (!handsFree) toggleListening(); else dictate();
+                break;
+            case TRIPLE_TAP: speakAnswer(); break;
+            case QUAD_TAP: sos(true); break;       // deliberate: four taps in a row
+            case SWIPE_RIGHT: speakOptions(); break;
+            case SWIPE_LEFT: if (talk != null) talk.reset(); scheduleListening(); break;
+            case SWIPE_UP: setAlerts(!alertSwitch.isChecked()); break;
+            case SWIPE_DOWN: pauseListening(); break;
+            case LONG_PRESS: speak(gestureHelp(), lang()); break;
+        }
+    }
+    private String gestureHelp() {
+        return local("Double-tap: listen. Three taps: repeat the answer. Four taps: SOS. Swipe right: options. Swipe left: stop speaking. Swipe up: alerts on or off. Swipe down: stop listening. Hold: hear this again.",
+                "Deux touches : écouter. Trois touches : répéter. Quatre touches : SOS. Glisser à droite : options. Glisser à gauche : arrêter la lecture. Glisser vers le haut : alertes. Glisser vers le bas : arrêter l’écoute. Appui long : réentendre ceci.",
+                "نقرتان: الاستماع. ثلاث نقرات: إعادة الجواب. أربع نقرات: نجدة. اسحب يمينًا: الخيارات. اسحب يسارًا: إيقاف الكلام. اسحب للأعلى: التنبيهات. اسحب للأسفل: إيقاف الاستماع. ضغطة طويلة: سماع هذا مجددًا.");
+    }
+    private void refreshGesturePad() {
+        if (gesturePad == null) return;
+        gesturePad.setText(local("Double-tap to talk\n\n4 taps: SOS · Swipe right: options\nSwipe up: alerts · Swipe down: stop listening\nHold for all gestures",
+                "Touchez deux fois pour parler\n\n4 touches : SOS · Glisser à droite : options\nHaut : alertes · Bas : arrêter l’écoute\nAppui long : tous les gestes",
+                "انقر مرتين للتحدث\n\n4 نقرات: نجدة · اسحب يمينًا: الخيارات\nللأعلى: التنبيهات · للأسفل: إيقاف الاستماع\nاضغط مطولًا لكل الإيماءات"));
+        gesturePad.setContentDescription(local("Gesture area. ", "Zone de gestes. ", "منطقة الإيماءات. ") + gestureHelp());
+    }
+    /** Spoken options menu: current state of each setting and how to change it. */
+    private void speakOptions() {
+        showOptions(true);
+        boolean alertsOn = alertSwitch.isChecked();
+        String text = local("Options. Alerts are " + (alertsOn ? "on; say alerts off" : "off; say alerts on") + ", or swipe up. "
+                        + (handsFree ? "Listening is on; say stop listening, or swipe down. " : "Listening is paused; double-tap the screen to listen. ")
+                        + "Say gestures to hear all gestures.",
+                "Options. Alertes " + (alertsOn ? "activées ; dites désactiver les alertes" : "désactivées ; dites activer les alertes") + ", ou glissez vers le haut. "
+                        + (handsFree ? "Écoute active ; dites arrête d’écouter, ou glissez vers le bas. " : "Écoute en pause ; touchez deux fois l’écran pour écouter. ")
+                        + "Dites gestes pour entendre tous les gestes.",
+                "الخيارات. التنبيهات " + (alertsOn ? "مفعلة؛ قل إيقاف التنبيهات" : "متوقفة؛ قل تشغيل التنبيهات") + " أو اسحب للأعلى. "
+                        + (handsFree ? "الاستماع مفعل؛ قل توقف عن الاستماع أو اسحب للأسفل. " : "الاستماع متوقف؛ انقر مرتين على الشاشة للاستماع. ")
+                        + "قل الإيماءات لسماع كل الإيماءات.");
+        speak(text, lang());
+    }
+    private void setAlerts(boolean on) {
+        alertSwitch.setChecked(on);   // its listener saves the choice and restarts/stops alert polling
+        speak(on ? local("Alerts on.", "Alertes activées.", "تم تشغيل التنبيهات.")
+                 : local("Alerts off. Swipe up or say alerts on to turn them back on.", "Alertes désactivées. Glissez vers le haut ou dites activer les alertes pour les remettre.", "تم إيقاف التنبيهات. اسحب للأعلى أو قل تشغيل التنبيهات لإعادتها."), lang());
+    }
+    /** Stop the microphone until the user double-taps the screen (or presses Tap to talk). */
+    private void pauseListening() {
+        Log.i(TAG, "listening: paused by voice or gesture");
+        setHandsFree(false);
+        cancelListening();
+        String text = local("Listening stopped. Double-tap the screen to listen again.",
+                "Écoute arrêtée. Touchez deux fois l’écran pour écouter à nouveau.",
+                "توقف الاستماع. انقر مرتين على الشاشة للاستماع مجددًا.");
+        status.setText(text);
+        speak(text, lang());
+    }
+
     private void scheduleListening() {
         handler.removeCallbacks(nextListen);
         if (handsFree && api != null) handler.postDelayed(nextListen, 650);
