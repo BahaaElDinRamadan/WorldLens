@@ -30,6 +30,7 @@ from .config import ROOT, Settings
 from .database import Database
 from .analysis import Analyzer
 from .obstacles import HAZARD_PRIORITY
+from concurrent.futures import ThreadPoolExecutor
 from .depth import reliable_objects, CLOSEST_Q, DepthEstimator, wants_distance, select_objects, distance_reply, CENTER_Q, wants_door_state, door_reply, DOOR_LABELS, DOOR_CHECK_PROMPT, combine_door, door_state_reply
 from .privacy import get_privacy, FacePrivacy, PrivacyError, ProtectedImage
 from .preview import LivePreview, RawImage
@@ -47,6 +48,9 @@ LIVE_DETECTION_MAX_AGE_SECONDS = 3
 DEPTH_HISTORY = 10  # covers LIVE_DETECTION_MAX_AGE_SECONDS at the GPU analysis rate
 # Visual memory keeps at most one analysed frame per this interval, whatever the analysis rate.
 PERSIST_INTERVAL_SECONDS = 1.0
+WRITING_SCAN_SECONDS = 1.0      # text-detector scan at most this often per camera (CPU, ~30 ms)
+WRITING_COOLDOWN_SECONDS = 30   # "Writing ahead" is not repeated for the same side within this
+WRITING_RECHECK_SECONDS = 3     # a candidate rejected by confirmation is retried at most this often
 BUILD = '2026-11-14-r3'  # reported in every answer so a stale server process is obvious
 Image.MAX_IMAGE_PIXELS = 16_000_000
 
@@ -193,6 +197,52 @@ class Service:
         self.sessions = {}
         self.accounts = Accounts(self.db)
         self.outbox = {}  # device -> admin messages waiting to be spoken on the phone
+        # Writing alerts: one background check at a time, never blocking detection (server/writing.py).
+        self.writing = {}  # device -> {'busy': bool, 'scanned': ts, 'checked': {side: ts}, 'spoken': {side: ts}}
+        self.writing_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='writing-check')
+        self.text_spotter = None
+
+    def check_writing(self, device, image, ts, generation):
+        """Say "Writing <side>. Ask me to read it." when legible writing comes into view."""
+        state = self.writing.setdefault(device, {'busy': False, 'scanned': 0, 'checked': {}, 'spoken': {}})
+        tracker = self.obstacles.get(device)
+        if state['busy'] or tracker is None or ts-state['scanned'] < WRITING_SCAN_SECONDS:
+            return
+        if self.ask_lock.locked():
+            return  # a question is being answered: do not compete with it for the image model
+        state['busy'] = True
+        state['scanned'] = ts
+
+        def run():
+            try:
+                from .writing import TextSpotter, confirm, side_of
+                if self.text_spotter is None:
+                    self.text_spotter = TextSpotter()
+                box = self.text_spotter.find(image)
+                if box is None:
+                    return
+                side = side_of(box, image.width)
+                now = time.time()
+                if (now-state['spoken'].get(side, -1e9) < WRITING_COOLDOWN_SECONDS
+                        or now-state['checked'].get(side, -1e9) < WRITING_RECHECK_SECONDS):
+                    return
+                state['checked'][side] = now
+                if not confirm(image.crop(box), self.settings, self.analyzer.languages):
+                    return
+                if self.generation.get(device, 0) != generation:
+                    return
+                now = time.time()
+                state['spoken'][side] = now
+                tracker.sequence += 1
+                tracker.last_alert = now
+                tracker.event = dict(id=tracker.sequence, ts=now, text=f'Writing {side}. Ask me to read it.',
+                                     urgent=False, kind='writing', label='writing')
+                log.info('Writing alert: device=%s side=%s', device, side)
+            except Exception:
+                log.exception('Writing check failed')
+            finally:
+                state['busy'] = False
+        self.writing_pool.submit(run)
 
     def set_location(self, device, lat, lon, acc, fix_age):
         if lat is None or lon is None:
@@ -306,7 +356,9 @@ class Service:
             st['rejected_frames'] = st.get('rejected_frames', 0) + 1
             st['rejected_reason'] = reason
             return None
-        if not force and not imaging.changed(sig,self.previous.get(device)) and ts-self.saved_at.get(device,0)<1:
+        # Camera frames are always detected (live alerts need every sample); for them the duplicate
+        # rule is enforced by the PERSIST_INTERVAL_SECONDS storage gate below instead.
+        if source != 'camera' and not force and not imaging.changed(sig,self.previous.get(device)) and ts-self.saved_at.get(device,0)<1:
             st['quality'] = 'unchanged'
             st['duplicate_frames'] = st.get('duplicate_frames', 0) + 1
             return None
@@ -324,6 +376,8 @@ class Service:
                 if pose:
                     obj['view_heading'], obj['pose_session'] = pose
             self.obstacles.setdefault(device, ObstacleTracker()).update(objects, ts)
+            self.check_writing(device, processed, ts,
+                               self.generation.get(device, 0) if generation is None else generation)
             guide = st.get('object_guide')
             if guide and pose:
                 matches = [o for o in objects if o['label']==guide['target']]

@@ -592,6 +592,8 @@ def distance_reply(question, measurement, lang):
                 'fr': f'{name.capitalize()} : environ {value} mètres de la caméra. Estimation en intérieur, pouvant être inexacte ; elle ne garantit pas un passage sûr.',
                 'ar': f'{name}: على مسافة تقريبية {value} متر من الكاميرا. تقدير داخل المبنى وقد يكون غير دقيق ولا يؤكد أن الطريق آمن.'}[lang]
     return {'text': text, 'spoken_text': text, 'speech_lang': lang, 'text_direction': 'rtl' if lang == 'ar' else 'auto',
-            'engine': 'YOLO-World + Depth Anything V2 Metric Indoor Small' if measured and not measurement.get('error') and not ambiguous else 'distance unavailable',
+            'engine': ('YOLO-World + Depth Anything V2 Metric Indoor '
+                       + ('Large' if 'Large' in str(measurement.get('model', '')) else 'Small'))
+                      if measured and not measurement.get('error') and not ambiguous else 'distance unavailable',
             'uncertain': True, 'distance_measurement': measurement,
             'notice': 'Approximate monocular indoor camera-depth estimate, not precision ranging. Outdoor, transparent, reflective and sparse objects are unreliable.'}

@@ -106,7 +106,17 @@ LABELS.update({
     'luggage': {'en': 'luggage', 'fr': 'bagage', 'ar': 'أمتعة'},
     'stroller': {'en': 'stroller', 'fr': 'poussette', 'ar': 'عربة أطفال'},
     'covered camera lens': {'en': 'covered camera lens', 'fr': 'objectif de caméra obstrué', 'ar': 'عدسة كاميرا محجوبة'},
+    'sign': {'en': 'sign', 'fr': 'panneau', 'ar': 'لافتة'},
 })
+# Spoken when OCR confirms there is writing in view; the user can then ask for it to be read.
+WRITING_CUE = {'en': 'Writing {side}. Ask me to read it.',
+               'fr': 'Texte {side}. Demandez-moi de le lire.',
+               'ar': 'كتابة {side}. اطلب مني قراءتها.'}
+
+
+def writing_cue(side, lang='en'):
+    place = side if lang == 'en' else PLACES[lang].get(side, side)
+    return WRITING_CUE[lang].format(side=place)
 PLACES = {'fr': {'left':'à gauche','right':'à droite','ahead':'devant','in view':'en vue'},
           'ar': {'left':'على اليسار','right':'على اليمين','ahead':'أمامك','in view':'في الصورة'}}
 TURNS = {'Turn the camera right.': ('Tournez la caméra à droite.', 'وجّه الكاميرا إلى اليمين.'),
@@ -124,6 +134,9 @@ def normalize(text):
 def cue_text(text, lang):
     if lang == 'en': return text
     if text in TURNS: return TURNS[text][lang == 'ar']
+    writing = re.fullmatch(r'Writing (ahead|left|right)\. Ask me to read it\.', text)
+    if writing:
+        return writing_cue(writing.group(1), lang)
     name, _, side = text.rstrip('.').lower().rpartition(' ')
     cue_names = {**LABELS, 'doorway': {'en':'doorway', 'fr':'ouverture de porte', 'ar':'فتحة الباب'}}
     if name in cue_names and side in PLACES[lang]:

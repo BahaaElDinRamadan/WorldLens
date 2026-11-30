@@ -153,7 +153,7 @@ def test_text_questions_return_unicode_transcription_and_speech_language(
     tmp_path, monkeypatch, question, lang, text, expected,
 ):
     monkeypatch.setattr('server.assistant._request_vision', lambda *a, **k: pytest.fail('OCR must not invoke Gemma'))
-    result = Assistant(Settings(data_dir=tmp_path)).answer(
+    result = Assistant(Settings(data_dir=tmp_path, vlm_base="", vlm_model="")).answer(  # OCR path under test
         question, [{'ocr': text, 'objects': [{'label': 'chair'}]}], lang,
     )
     assert result['engine'] == 'local OCR'
@@ -166,7 +166,7 @@ def test_unreadable_current_frame_never_uses_older_text(tmp_path, monkeypatch):
     monkeypatch.setattr('server.assistant.read_label', lambda *a, **k: dict(text='', status='ready'))
     out = io.BytesIO()
     sample().save(out, 'JPEG')
-    result = Assistant(Settings(data_dir=tmp_path)).answer(
+    result = Assistant(Settings(data_dir=tmp_path, vlm_base="", vlm_model="")).answer(  # OCR path under test
         'Read this text.', [
             {'ocr': '', '_image_bytes': out.getvalue(), 'objects': []},
             {'ocr': 'Old sign', 'objects': []},
@@ -242,7 +242,7 @@ def test_blocked_ocr_does_not_hold_detector_lock(tmp_path, monkeypatch):
 
 def test_safety_question_mentioning_a_sign_keeps_obstacle_route(tmp_path, monkeypatch):
     monkeypatch.setattr('server.assistant.read_label', lambda *a, **k: pytest.fail('Safety question must not OCR'))
-    result = Assistant(Settings(data_dir=tmp_path)).answer(
+    result = Assistant(Settings(data_dir=tmp_path, vlm_base="", vlm_model="")).answer(  # OCR path under test
         'Is it safe to walk past that sign?', [{'objects': [], 'ocr': 'Old sign'}], 'en',
     )
     assert result['engine'] != 'local OCR'

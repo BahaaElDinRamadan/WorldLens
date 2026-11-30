@@ -573,3 +573,88 @@ def test_analysis_interval_is_faster_on_gpu_and_configurable(tmp_path, monkeypat
     assert service.analysis_interval() == 1.0
     service.settings = Settings(data_dir=tmp_path, analysis_interval=.5)
     assert service.analysis_interval() == .5
+
+
+def test_writing_cue_is_localized():
+    from server.languages import cue_text
+    assert cue_text('Writing ahead. Ask me to read it.', 'en') == 'Writing ahead. Ask me to read it.'
+    assert cue_text('Writing left. Ask me to read it.', 'fr') == 'Texte à gauche. Demandez-moi de le lire.'
+    assert cue_text('Writing right. Ask me to read it.', 'ar') == 'كتابة على اليمين. اطلب مني قراءتها.'
+
+
+def test_has_writing_needs_confident_letters():
+    from server.writing import has_writing
+    assert has_writing({'tokens': [{'text': 'EXIT', 'confidence': 91}]})
+    assert has_writing({'tokens': [{'text': '24', 'confidence': 80}, {'text': 'B7', 'confidence': 75}]})
+    assert not has_writing({'tokens': [{'text': 'EXIT', 'confidence': 30}]})       # unsure
+    assert not has_writing({'tokens': [{'text': '|', 'confidence': 95}, {'text': '~', 'confidence': 95}]})
+    assert not has_writing({'tokens': []})
+
+
+def test_text_detector_finds_a_sign_and_its_side():
+    from PIL import ImageDraw, ImageFont
+    from server.writing import TextSpotter, MODEL, side_of
+    if not MODEL.is_file():
+        pytest.skip('run scripts/setup_textdet.py')
+    spotter = TextSpotter()
+    blank = Image.new('RGB', (480, 640), (200, 190, 180))
+    assert spotter.find(blank) is None
+    sign = blank.copy()
+    ImageDraw.Draw(sign).rectangle([300, 100, 470, 160], fill='white')
+    ImageDraw.Draw(sign).text((310, 110), 'EXIT 24', fill='black', font=ImageFont.truetype('arial.ttf', 36))
+    box = spotter.find(sign)
+    assert box is not None and side_of(box, sign.width) == 'right'
+
+
+class InlinePool:
+    def submit(self, fn):
+        fn()
+
+
+def writing_service(monkeypatch, confirmed=True):
+    from server import writing
+    service = object.__new__(Service)
+    service.analyzer = SimpleNamespace(languages='eng')
+    service.settings = SimpleNamespace(vlm_base='', vlm_model='')
+    service.generation = {'phone': 0}
+    service.obstacles = {'phone': ObstacleTracker()}
+    service.writing = {}
+    service.writing_pool = InlinePool()
+    service.ask_lock = SimpleNamespace(locked=lambda: False)
+    service.text_spotter = SimpleNamespace(find=lambda image: (10, 10, 40, 30))  # text on the left
+    calls = []
+    monkeypatch.setattr(writing, 'confirm', lambda crop, settings, languages='': calls.append(crop.size) or confirmed)
+    return service, calls
+
+
+def test_confirmed_writing_produces_one_localized_alert(monkeypatch):
+    service, calls = writing_service(monkeypatch)
+    image = Image.new('RGB', (100, 100))
+    service.check_writing('phone', image, 100.0, 0)
+    event = service.obstacles['phone'].event
+    assert calls and event['text'] == 'Writing left. Ask me to read it.' and event['kind'] == 'writing'
+    service.check_writing('phone', image, 101.5, 0)        # same side within the cooldown
+    assert len(calls) == 1 and service.obstacles['phone'].event['id'] == event['id']
+
+
+def test_unconfirmed_text_and_busy_questions_stay_silent(monkeypatch):
+    service, calls = writing_service(monkeypatch, confirmed=False)
+    service.check_writing('phone', Image.new('RGB', (100, 100)), 100.0, 0)
+    assert calls and service.obstacles['phone'].event is None
+    service, calls = writing_service(monkeypatch)
+    service.ask_lock = SimpleNamespace(locked=lambda: True)   # a question is being answered
+    service.check_writing('phone', Image.new('RGB', (100, 100)), 100.0, 0)
+    assert not calls and service.obstacles['phone'].event is None
+
+def test_reading_uses_gemma_first_and_ocr_only_as_fallback(tmp_path, monkeypatch):
+    from server import assistant as A
+    a = Assistant(Settings(data_dir=tmp_path, vlm_base='http://127.0.0.1:11434/v1', vlm_model='gemma3:4b'))
+    monkeypatch.setattr(A, '_request_vision', lambda *x, **k: {'readable': True, 'text': 'EXIT\nSortie', 'uncertain': False})
+    monkeypatch.setattr(A, 'read_evidence', lambda *x, **k: pytest.fail('OCR must not run when Gemma read the text'))
+    r = a.answer('Read the sign', [dict(objects=[], ocr='', ts=time.time())], 'en')
+    assert r['engine'] == 'vision model text reading' and r['visible_text'] == 'EXIT\nSortie'
+    def broken(*x, **k):
+        raise A.VisionRequestError('Vision endpoint returned HTTP 500.', None)
+    monkeypatch.setattr(A, '_request_vision', broken)
+    monkeypatch.setattr(A, 'read_evidence', lambda frames, lang, q='': {'text': 'It reads:\nEXIT', 'engine': 'local OCR'})
+    assert a.answer('Read the sign', [dict(objects=[], ocr='', ts=time.time())], 'en')['engine'] == 'local OCR'

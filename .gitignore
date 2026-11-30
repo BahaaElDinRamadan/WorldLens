@@ -55,3 +55,4 @@ android/app/src/debug/res/raw/worldlens_local_ca.pem
 calibration/*.csv
 calibration/images/*
 !calibration/images/.gitkeep
+models/textdet/
