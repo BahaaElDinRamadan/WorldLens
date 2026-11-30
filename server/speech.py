@@ -30,6 +30,54 @@ PROMPTS = {
     "ar": "المفردات: كرسي، طاولة، باب، درج، عائق، مسافة، اقرأ، نص.",
 }
 
+# Phrases Whisper is known to invent from background noise, music or distant chatter
+# (training-data artefacts from video subtitles). Rejected only when they are the WHOLE transcript.
+HALLUCINATED_PHRASES = {
+    "thank you", "thank you very much", "thanks for watching", "thank you for watching",
+    "please subscribe", "subscribe", "bye", "you", "okay", "so", "subtitles by the amara.org community",
+    "merci", "merci beaucoup", "merci d'avoir regardé", "sous-titrage st' 501", "sous-titres réalisés par la communauté d'amara.org",
+    "شكرا", "شكراً", "شكرا لكم", "شكرا على المشاهدة", "اشتركوا في القناة", "ترجمة نانسي قنقر",
+}
+# Whisper's own repetition signal: a segment whose text compresses this well is looping.
+MAX_COMPRESSION_RATIO = 2.4
+
+
+def _normal(text):
+    import re
+    return re.sub(r"[^\w\s']", " ", text.casefold()).split()
+
+
+def looks_hallucinated(text):
+    """True for transcripts that are almost certainly not a real question.
+
+    Catches the two failure modes seen in live use: a known noise phrase on its own
+    ("Thank you."), and one phrase looped several times ("The road ahead, the road ahead...").
+    A genuine short question ("What is in front of me?") passes.
+    """
+    words = _normal(text)
+    if not words:
+        return True
+    if " ".join(words) in HALLUCINATED_PHRASES:
+        return True
+    if len(words) < 6:
+        return False
+    # The whole transcript is one sentence of 4+ words said twice or more ("X. X." / "X. X. X.").
+    for parts in (2, 3):
+        if len(words) % parts == 0 and len(words) // parts >= 4:
+            size = len(words) // parts
+            if all(words[i * size:(i + 1) * size] == words[:size] for i in range(parts)):
+                return True
+    # Any 1-4 word phrase covering at least half of the transcript through repetition.
+    for size in (1, 2, 3, 4):
+        grams = [tuple(words[i:i + size]) for i in range(len(words) - size + 1)]
+        if not grams:
+            continue
+        top = max(grams.count(g) for g in set(grams))
+        if top >= 3 and top * size >= len(words) * 0.5:
+            return True
+    # Very low variety of words over a long transcript is another looping sign.
+    return len(words) >= 12 and len(set(words)) / len(words) < 0.35
+
 
 def _expose_pip_cuda_libraries():
     """Windows: make the cuBLAS/cuDNN DLLs installed by `pip install nvidia-cublas-cu12 nvidia-cudnn-cu12` loadable."""
@@ -149,6 +197,9 @@ def transcribe_audio(audio_bytes, suffix=".webm", hint=None):
             # Drop Whisper's well-known hallucinations on near-silence.
             if segment.no_speech_prob > 0.6 and segment.avg_logprob < -1.0:
                 continue
+            # Looping output (Whisper's own compression-ratio signal) or a very unconfident decode.
+            if getattr(segment, 'compression_ratio', 0) > MAX_COMPRESSION_RATIO or segment.avg_logprob < -1.2:
+                continue
             kept.append(segment.text.strip())
         return " ".join(kept).strip(), info
 
@@ -164,6 +215,11 @@ def transcribe_audio(audio_bytes, suffix=".webm", hint=None):
         text, info = run(language, PROMPTS[language])
     timing['transcribe_ms'] = round((time.perf_counter() - tick) * 1000)
     timing['total_ms'] = round((time.perf_counter() - started) * 1000)
+    if text and looks_hallucinated(text):
+        # Treated like silence: the app hears "nothing" instead of sending noise to Gemma as a question.
+        log.info('Voice transcription: discarded a likely noise hallucination (%d chars)', len(text))
+        timing['discarded'] = 'hallucination'
+        text = ''
 
     log.info(
         'Voice transcription: audio=%.1fs language=%s hint=%s confidence=%.2f chars=%d timing=%s',

@@ -72,7 +72,7 @@ def fake_estimator(**kwargs):
 
 
 def test_cache_covers_object_set_and_is_immutable(monkeypatch):
-    value=fake_estimator()
+    value=fake_estimator(depth_scale=1.0)  # unscaled, so the cached value is the worker's value
     image=Image.new('RGB',(80,80));now=time.time()
     a=value.estimate('phone',1,image,[obj('chair')],now)
     b=value.estimate('phone',1,image,[obj('door')],now)

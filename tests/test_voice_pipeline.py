@@ -126,3 +126,24 @@ def test_urgent_distance_question_is_not_blocked_by_slow_visual_answer(client, m
         release.set()
         thread.join(15)
     assert outcome['visual'].status_code == 200
+
+
+@pytest.mark.parametrize('text', [
+    # Transcripts actually received from the phone in noisy live use.
+    'Thank you, Adam. Thank you, Adam. Thank you.',
+    'The road ahead, the road ahead. The road ahead. The road ahead.',
+    "I'm going to have a drink. I'm going to have a drink. I'm going to have a drink.",
+    "I'm not going to be able to do it. I'm not going to be able to do it.",
+    'Thank you.', 'Thanks for watching!', 'Merci.', 'شكرا', '؟؟؟؟؟؟؟؟؟؟؟؟',
+])
+def test_noise_hallucinations_are_discarded(text):
+    assert speech.looks_hallucinated(text)
+
+
+@pytest.mark.parametrize('text', [
+    'What is in front of me?', 'How far is the chair?', 'Read the clock.',
+    'Is the door open or closed?', "Qu'est-ce qu'il y a devant moi ?", 'ما الذي أمامي؟',
+    'Thank you, what is on the table?', 'Read the text on the left sign please',
+])
+def test_real_questions_are_kept(text):
+    assert not speech.looks_hallucinated(text)

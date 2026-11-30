@@ -27,15 +27,42 @@ def test_metric_sampling_insets_box_avoids_background_and_rejects_mixed_depth():
     assert sample_object(plane, [float('nan'), 0, 80, 80]) is None
 
 
-def test_depth_config_rejects_relative_and_larger_checkpoints():
-    from server.config import ROOT
-    # Small/metric/20 m are validated independently of presence of weights.
+def test_depth_config_accepts_only_official_metric_small_and_large():
+    # Small/Large metric/20 m are validated independently of presence of weights.
     config = {'model_type': 'depth_anything', 'depth_estimation_type': 'metric', 'max_depth': 20,
               'backbone_config': {'hidden_size': 384}, 'neck_hidden_sizes': [48, 96, 192, 384]}
-    validate_config(config)
-    for update in ({'depth_estimation_type':'relative'}, {'max_depth':80}, {'backbone_config':{'hidden_size':768}}):
+    assert validate_config(config) == 'small'
+    large = {**config, 'backbone_config': {'hidden_size': 1024}, 'neck_hidden_sizes': [256, 512, 1024, 1024]}
+    assert validate_config(large) == 'large'
+    for update in ({'depth_estimation_type':'relative'}, {'max_depth':80},
+                   # Base: measured less accurate than both Small and Large, so not accepted.
+                   {'backbone_config':{'hidden_size':768}, 'neck_hidden_sizes':[96, 192, 384, 768]},
+                   # Large backbone with a mismatched neck is not an official checkpoint.
+                   {'backbone_config':{'hidden_size':1024}}):
         with pytest.raises(ValueError):
             validate_config({**config, **update})
+
+
+def test_measured_correction_follows_the_loaded_model_unless_calibrated(tmp_path):
+    from server.config import Settings
+    estimator = DepthEstimator(Settings(data_dir=tmp_path, depth_scale=None))
+    estimator.size = 'large'
+    assert estimator.scale() == 0.865
+    estimator.size = 'small'  # e.g. a computer without a GPU fell back to Small
+    assert estimator.scale() == 0.892
+    calibrated = DepthEstimator(Settings(data_dir=tmp_path, depth_scale=1.1))
+    calibrated.size = 'large'
+    assert calibrated.scale() == 1.1  # a tape-measure calibration replaces the default correction
+
+
+def test_depth_scale_setting_is_optional(monkeypatch, tmp_path):
+    from server.config import Settings
+    monkeypatch.delenv('DEPTH_SCALE', raising=False)
+    assert Settings(data_dir=tmp_path).depth_scale is None
+    monkeypatch.setenv('DEPTH_SCALE', '')
+    assert Settings(data_dir=tmp_path).depth_scale is None
+    monkeypatch.setenv('DEPTH_SCALE', '5')
+    assert Settings(data_dir=tmp_path).depth_scale == 2.0  # still clamped to [0.5, 2.0]
 
 
 def test_selection_uses_requested_object_or_position_and_preserves_doorway():

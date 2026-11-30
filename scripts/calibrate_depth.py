@@ -148,7 +148,7 @@ def run_images(hfov):
     try:
         for item in read_rows(CAL/'manifest.csv'):
             row = dict(source='photo',label=item['label'],true_m=item['true_m'],
-                       depth_scale=settings.depth_scale,device='photo-camera')
+                       depth_scale=depth.scale(),device='photo-camera')
             try:
                 manual = [float(item[k]) for k in ('x1','y1','x2','y2')] if item.get('x1') else None
                 with Image.open(CAL/'images'/item['file']) as source:

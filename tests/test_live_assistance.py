@@ -82,7 +82,8 @@ def test_measurement_is_kept_when_inference_outlasts_the_frame_age_limit(tmp_pat
     """Frame was 2.6 s old when asked (limit 3 s); inference then took 0.6 s. Used to be rejected as expired."""
     estimator_ = estimator(tmp_path, .6, {'objects': [dict(label='chair', distance_m=2.1)], 'inference_ms': 600})
     result = estimator_.estimate('phone', 0, Image.new('RGB', (80, 80)), [dict(label='chair')], time.time() - 2.6)
-    assert 'error' not in result and result['objects'][0]['distance_m'] == 2.1
+    # distance_m is the raw 2.1 times the default correction for the (unreported, so Small) model
+    assert 'error' not in result and result['objects'][0]['distance_m'] == round(2.1 * estimator_.scale(), 1)
     assert result['frame_age_at_answer_s'] > estimator_.settings.depth_max_age  # really older than the limit by then
 
 
@@ -283,7 +284,7 @@ def test_distance_answer_uses_the_confident_detection_not_the_nearest_weak_one()
     assert '2.0' in distance_reply('How far is the closest chair?', {'objects': both}, 'en')['text']
 
 
-def test_slow_image_model_sends_overview_questions_to_the_fast_detector(tmp_path, monkeypatch):
+def test_slow_image_model_still_answers_overview_questions_with_gemma(tmp_path, monkeypatch):
     from server.assistant import Assistant, VisionRequestError
     assistant = Assistant(Settings(data_dir=tmp_path, vlm_base='http://127.0.0.1:11434/v1', vlm_model='gemma3:4b'))
 
@@ -291,11 +292,40 @@ def test_slow_image_model_sends_overview_questions_to_the_fast_detector(tmp_path
         raise VisionRequestError('Vision request timed out after 60 seconds.')
     monkeypatch.setattr('server.assistant._request_vision', too_slow)
     assert assistant.probe_vision() is None and assistant._vision_slow()
-    monkeypatch.setattr('server.assistant._request_vision', lambda *a, **k: pytest.fail('a slow model must not be waited on'))
+    calls = []
+    def gemma(*a, **k):
+        calls.append(1)
+        return {'answer': 'A chair.', 'uncertain': False}
+    monkeypatch.setattr('server.assistant._request_vision', gemma)
     frames = [dict(objects=[obj('chair', 40, 30, 50)], ocr='', ts=time.time())]
     for lang, question in (('en', 'What is in front of me?'), ('fr', "Qu'est-ce qu'il y a devant moi ?"), ('ar', 'ما الذي أمامي؟')):
         reply = assistant.answer(question, frames, lang)
-        assert reply['engine'] == 'object detector' and reply['spoken_text'] and reply['speech_lang'] == lang
+        assert reply['engine'] == 'vision model' and reply['speech_lang'] == lang
+    assert len(calls) == 3
+    # The detector answer is still available when the user explicitly picks fast analysis.
+    assert assistant.answer('What is in front of me?', frames, 'en', 'fast')['engine'] == 'object detector'
+
+
+def test_transient_gemma_error_is_retried_once(tmp_path, monkeypatch):
+    from server.assistant import Assistant, VisionRequestError
+    assistant = Assistant(Settings(data_dir=tmp_path, vlm_base='http://127.0.0.1:11434/v1', vlm_model='gemma3:4b'))
+    calls = []
+    def flaky(*a, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            raise VisionRequestError('Vision endpoint returned HTTP 500.', None)
+        return {'answer': 'A chair on the left.', 'uncertain': False}
+    monkeypatch.setattr('server.assistant._request_vision', flaky)
+    frames = [dict(objects=[obj('chair', 20, 30, 50)], ocr='', ts=time.time())]
+    reply = assistant.answer('What is on the table?', frames, 'en')
+    assert reply['engine'] == 'vision model' and len(calls) == 2
+
+    calls.clear()
+    def slow(*a, **k):
+        calls.append(1)
+        raise VisionRequestError('Vision request timed out after 60 seconds.', None)
+    monkeypatch.setattr('server.assistant._request_vision', slow)
+    assert assistant.answer('What is on the table?', frames, 'en')['engine'] == 'local evidence' and len(calls) == 1
 
 
 @pytest.mark.skipif(not (ROOT / 'models/depth-anything-v2-metric-indoor-small/model.safetensors').is_file(),

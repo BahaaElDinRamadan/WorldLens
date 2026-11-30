@@ -1135,7 +1135,7 @@ def create_app(settings=None):
                 'generation': generation, 'captured_at': frame['ts'],
                 'frame_age_at_question_s': round(now-frame['ts'], 2),
                 'frame_age_at_answer_s': round(time.time()-frame['ts'], 2),
-                'inference_ms': measurement.get('inference_ms'), 'depth_scale': service.settings.depth_scale,
+                'inference_ms': measurement.get('inference_ms'), 'depth_scale': measurement.get('depth_scale', service.depth.scale()),
                 'build': BUILD, 'wall_ms': round((time.perf_counter()-started)*1000),
                 'objects': [{k:o.get(k) for k in ('label', 'confidence', 'box', 'position', 'area_ratio',
                     'distance_m', 'distance_m_raw', 'p10_m', 'p25_m', 'median_all_m', 'depth_spread_m',
@@ -1145,7 +1145,7 @@ def create_app(settings=None):
     @api.get('/diagnostics')
     async def diagnostics(who: Principal = Depends(auth)):
         from . import speech
-        return {'build': BUILD, 'depth': service.depth.status, 'depth_scale': service.settings.depth_scale,
+        return {'build': BUILD, 'depth': service.depth.status, 'depth_scale': service.depth.scale(),
                 'speech_model_loaded': speech.get_speech_model.cache_info().currsize > 0,
                 'image_model_slow': service.assistant._vision_slow(), 'detector': service.analyzer.status.get('objects'),
                 'devices': {k: {f: v.get(f) for f in ('state', 'quality', 'analysis_ms', 'received', 'dropped')} for k, v in service.devices.items() if who.admin or k == who.device}}

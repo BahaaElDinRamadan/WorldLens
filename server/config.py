@@ -34,13 +34,21 @@ class Settings:
     allow_remote: bool = field(default_factory=lambda: os.getenv('ALLOW_REMOTE_AI', 'false').lower() == 'true')
 
     depth_enabled: bool = field(default_factory=lambda: os.getenv('ENABLE_DEPTH', 'false').lower() == 'true')
-    depth_model_dir: Path = field(default_factory=lambda: Path(os.getenv('DEPTH_MODEL_DIR', str(ROOT/'models/depth-anything-v2-metric-indoor-small'))))
+    # Large is more accurate after correction (7.9% vs 11.1% mean error on held-out NYU images) and is
+    # used when downloaded (scripts/setup_depth.py --large); without a GPU the worker falls back to Small.
+    depth_model_dir: Path = field(default_factory=lambda: Path(os.getenv('DEPTH_MODEL_DIR') or str(
+        ROOT/'models/depth-anything-v2-metric-indoor-large'
+        if (ROOT/'models/depth-anything-v2-metric-indoor-large/config.json').is_file()
+        else ROOT/'models/depth-anything-v2-metric-indoor-small')))
     depth_device: str = field(default_factory=lambda: os.getenv('DEPTH_DEVICE', 'auto').strip().lower())  # auto | cuda | cpu
     depth_threads: int = field(default_factory=lambda: max(1, min(4, int(os.getenv('DEPTH_CPU_THREADS', '2')))))
     depth_timeout: float = field(default_factory=lambda: min(15, max(1, float(os.getenv('DEPTH_TIMEOUT_SECONDS', '8')))))
     depth_max_age: float = field(default_factory=lambda: min(5, max(1, float(os.getenv('DEPTH_MAX_AGE_SECONDS', '3')))))
     # Only set after measuring real distances (scripts/calibrate_depth.py). 1.0 = the model's own meters.
-    depth_scale: float = field(default_factory=lambda: min(2.0, max(.5, float(os.getenv('DEPTH_SCALE', '1.0')))))
+    # None = use the loaded depth model's measured correction (server/depth.py DEFAULT_SCALE).
+    # Set DEPTH_SCALE only from a tape-measure calibration of your own phone (scripts/calibrate_depth.py).
+    depth_scale: float | None = field(default_factory=lambda: (
+        min(2.0, max(.5, float(os.environ['DEPTH_SCALE']))) if os.getenv('DEPTH_SCALE', '').strip() else None))
     depth_min_interval: float = field(default_factory=lambda: max(1, float(os.getenv('DEPTH_MIN_INTERVAL_SECONDS', '2'))))
 
     depth_init_timeout: float = field(default_factory=lambda: max(5, min(600, float(os.getenv('DEPTH_INIT_TIMEOUT_SECONDS', '45')))))

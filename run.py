@@ -53,7 +53,7 @@ def ensure_mysql():
     if host not in ('127.0.0.1', 'localhost') or not ini.exists():
         print(f'WORLD LENS: MySQL is not reachable on {host}:{port}. Start it, then run this again.', flush=True)
         return
-    parser = configparser.ConfigParser(strict=False)
+    parser = configparser.ConfigParser(strict=False, allow_no_value=True, interpolation=None)  # my.ini has bare flags like skip-log-bin
     parser.read(ini)
     if parser.get('mysqld', 'port', fallback='').strip('"') != str(port):
         print(f'WORLD LENS: MySQL is not reachable on port {port}, and data/mysql.ini uses another port.', flush=True)

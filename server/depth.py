@@ -26,13 +26,31 @@ def wants_distance(question):
     return bool(DISTANCE_Q.search(normalize(question)))
 
 
+# Official V2 Metric Indoor checkpoints accepted, keyed by backbone width. Base is deliberately
+# excluded: on NYU Depth V2 it was less accurate than both Small and Large (docs/DEPTH_EVALUATION.md).
+SUPPORTED_SIZES = {
+    384: ('small', [48, 96, 192, 384]),
+    1024: ('large', [256, 512, 1024, 1024]),
+}
+# Every checkpoint over-estimates indoor distances on real (NYU Depth V2) photos. This is the median
+# true/predicted ratio fitted on 150 NYU images and validated on 150 different ones; it applies only
+# when DEPTH_SCALE is not set (a tape-measure calibration of the actual phone overrides it).
+DEFAULT_SCALE = {'small': 0.892, 'large': 0.865}
+MODEL_IDS = {'small': 'depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf',
+             'large': 'depth-anything/Depth-Anything-V2-Metric-Indoor-Large-hf'}
+
+
 def validate_config(config):
-    if not (config.get('model_type') == 'depth_anything'
+    """Return 'small' or 'large' for an official V2 Metric Indoor checkpoint, else raise."""
+    hidden = config.get('backbone_config', {}).get('hidden_size')
+    size = SUPPORTED_SIZES.get(hidden)
+    if not (size
+            and config.get('model_type') == 'depth_anything'
             and config.get('depth_estimation_type') == 'metric'
             and config.get('max_depth') == 20
-            and config.get('backbone_config', {}).get('hidden_size') == 384
-            and config.get('neck_hidden_sizes') == [48, 96, 192, 384]):
-        raise ValueError('Expected the official V2 Metric Indoor Small configuration')
+            and config.get('neck_hidden_sizes') == size[1]):
+        raise ValueError('Expected the official V2 Metric Indoor Small or Large configuration')
+    return size[0]
 
 
 def sample_object(depth, box):
@@ -245,17 +263,22 @@ def _serve(connection, model_dir, threads, device='auto'):
         torch.set_num_interop_threads(1)
         stage = 'validating local checkpoint'
         connection.send({'stage': stage})
-        config = json.loads((ROOT/model_dir/'config.json').read_text(encoding='utf-8'))
-        validate_config(config)
-        processor = AutoImageProcessor.from_pretrained(str(ROOT/model_dir), local_files_only=True, trust_remote_code=False)
-        stage = 'loading weights'
-        connection.send({'stage': stage})
-        model = AutoModelForDepthEstimation.from_pretrained(str(ROOT/model_dir), local_files_only=True, trust_remote_code=False).eval()
-        stage = 'initializing device'
-        connection.send({'stage': stage})
         chosen = 'cuda' if device in ('auto', 'cuda') and torch.cuda.is_available() else 'cpu'
         if device == 'cuda' and chosen != 'cuda':
             raise RuntimeError('DEPTH_DEVICE=cuda but PyTorch cannot access the GPU')
+        model_dir = ROOT/model_dir
+        size = validate_config(json.loads((model_dir/'config.json').read_text(encoding='utf-8')))
+        small_dir = model_dir.parent/'depth-anything-v2-metric-indoor-small'
+        if size == 'large' and chosen == 'cpu' and (small_dir/'config.json').is_file():
+            # Large takes seconds per frame on a CPU (beyond DEPTH_TIMEOUT_SECONDS); Small stays usable.
+            model_dir = small_dir
+            size = validate_config(json.loads((model_dir/'config.json').read_text(encoding='utf-8')))
+        processor = AutoImageProcessor.from_pretrained(str(model_dir), local_files_only=True, trust_remote_code=False)
+        stage = 'loading weights'
+        connection.send({'stage': stage})
+        model = AutoModelForDepthEstimation.from_pretrained(str(model_dir), local_files_only=True, trust_remote_code=False).eval()
+        stage = 'initializing device'
+        connection.send({'stage': stage})
         try:
             model = model.to(chosen)
             if chosen == 'cuda':  # prove a real forward pass works before reporting ready
@@ -266,7 +289,7 @@ def _serve(connection, model_dir, threads, device='auto'):
                 raise
             chosen = 'cpu'  # e.g. a PyTorch build without kernels for this GPU: fall back, do not fail
             model = model.to('cpu')
-        connection.send({'ready': True, 'device': chosen, 'parameters': sum(p.numel() for p in model.parameters()), 'stage': 'ready'})
+        connection.send({'ready': True, 'device': chosen, 'size': size, 'parameters': sum(p.numel() for p in model.parameters()), 'stage': 'ready'})
         while True:
             message = connection.recv()
             stage = 'inference'
@@ -350,9 +373,11 @@ class DepthEstimator:
                 raise RuntimeError(result['error'])
             if result.get('ready'):
                 break
+        self.size = result.get('size', 'small')
         self.diagnostics.update(load_ms=round((time.monotonic()-started)*1000),
-                                device=result.get('device'), last_error=None)
-        self.status = f"ready ({str(result.get('device', 'cpu')).upper()}, on demand, indoor only)"
+                                device=result.get('device'), model_size=self.size,
+                                depth_scale=self.scale(), last_error=None)
+        self.status = f"ready ({str(result.get('device', 'cpu')).upper()}, {self.size} model, on demand, indoor only)"
         log.info('Depth initialized: %s diagnostics=%s', self.status, self.diagnostics)
 
     def warmup(self):
@@ -386,6 +411,12 @@ class DepthEstimator:
         self.recovery_thread = threading.Thread(target=self.warmup, name='depth-recovery', daemon=True)
         self.recovery_thread.start()
         return True
+
+    def scale(self):
+        """DEPTH_SCALE when the user set it (phone calibration), else the loaded model's NYU correction."""
+        if self.settings.depth_scale is not None:
+            return self.settings.depth_scale
+        return DEFAULT_SCALE.get(getattr(self, 'size', 'small'), 1.0)
 
     @staticmethod
     def object_key(obj):
@@ -423,7 +454,7 @@ class DepthEstimator:
                 self.diagnostics.update(last_error=self.status, retry_after_monotonic=time.monotonic()+settings.depth_retry_cooldown)
                 log.info('Distance rejected: depth inference timed out'); return {'error': 'depth inference timed out'}
             result = self.connection.recv()
-            scale = settings.depth_scale
+            scale = self.scale()
             if 'error' not in result:
                 result = copy.deepcopy(result)
                 for o in result.get('objects', []):
@@ -448,7 +479,7 @@ class DepthEstimator:
                 log.info('Distance rejected: depth inference failed'); return {'error': 'depth inference failed'}
             if time.time()-captured_at > settings.depth_answer_max_age:
                 return {'error': 'measurement expired before answer'}
-            result.update(captured_at=captured_at, cached=False, model=MODEL_ID, indoor_only=True,
+            result.update(captured_at=captured_at, cached=False, model=MODEL_IDS.get(getattr(self, 'size', 'small'), MODEL_ID), indoor_only=True,
                           frame_age_at_question_s=round(question_age, 2),
                           frame_age_at_answer_s=round(time.time()-captured_at, 2))
             log.info('Distance measured: device=%s objects=%d inference_ms=%s frame_age_at_question=%.2fs at_answer=%.2fs',
