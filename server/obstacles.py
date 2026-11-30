@@ -16,6 +16,9 @@ URGENT_LABELS = {'stairs', 'steps', 'curb', 'barrier', 'person', 'car', 'truck',
                  'motorcycle', 'bicycle', 'stroller', 'traffic cone'}
 URGENT_AREA = .10
 APPROACH_AREA = .15
+# "Approaching" compares the object's size with how it looked about this long ago, so the check
+# behaves the same whether frames are analysed once a second (CPU) or several times a second (GPU).
+APPROACH_WINDOW_SECONDS = 1.2
 INFO_COOLDOWN_SECONDS = 30  # The same stationary chair/door/table is not repeated.
 
 
@@ -93,26 +96,34 @@ class ObstacleTracker:
             matches = [t for t in self.tracks if id(t) not in used and t['object']['label'] == o['label'] and iou(t['object']['box'], o['box']) > .25]
             t = max(matches, key=lambda t: iou(t['object']['box'], o['box'])) if matches else None
             if t is None:
-                t = dict(object=o, seen=now, hits=0, spoken=-100, spoken_area=0, position=o['position'])
+                t = dict(object=o, seen=now, hits=0, spoken=-100, spoken_area=0, position=o['position'], history=[])
                 self.tracks.append(t)
             used.add(id(t))
             moved = t['position'] != o['position']
             area = o.get('area_ratio', 0)
-            expanding = area >= .06 and area >= 1.25 * t['object'].get('area_ratio', 0)
-            t.update(object=o, seen=now, hits=t['hits']+1)
+            history = [(ts, a) for ts, a in t.get('history', []) if now-ts <= APPROACH_WINDOW_SECONDS]
+            reference = history[0][1] if history else t['object'].get('area_ratio', 0)
+            expanding = area >= .06 and area >= 1.25 * reference
+            t.update(object=o, seen=now, hits=t['hits']+1, history=history+[(now, area)])
             finding = now < self.find_chair_until and o['label'] == 'chair'
             center = o.get('position') == 'center'
             relevant = o['label'] in HAZARD_PRIORITY
             central = center and (area >= .10 or expanding)
             side_hazard = relevant and not center and area >= .08
             changed = moved or area >= 1.5 * t['spoken_area']
+            # Only real obstacles can become urgent by approaching (a banana held up is not a hazard).
             t['urgent'] = bool(center and ((o['label'] in URGENT_LABELS and area >= URGENT_AREA)
-                                           or (expanding and area >= APPROACH_AREA)))
+                                           or (relevant and expanding and area >= APPROACH_AREA)))
             # Ordinary objects are announced once, then stay quiet for INFO_COOLDOWN_SECONDS.
             quiet = not t['urgent'] and not finding and now-self.info_spoken.get((o['label'], o['position']), -1e9) < INFO_COOLDOWN_SECONDS
-            if (finding or central or side_hazard) and t['hits'] >= 2 and not quiet and (t['spoken'] < 0 or changed and now-t['spoken'] >= 5):
+            # An object first announced as ordinary that turns urgent (e.g. approaching fast) is
+            # escalated at once rather than waiting out the usual repeat gaps.
+            escalation = t['urgent'] and t['spoken'] >= 0 and not t.get('spoken_urgent')
+            if (finding or central or side_hazard) and t['hits'] >= 2 and not quiet and (
+                    t['spoken'] < 0 or changed and now-t['spoken'] >= 5 or escalation):
                 candidates.append(t)
-        if candidates and now-self.last_alert >= 4:
+        if candidates and (now-self.last_alert >= 4 or any(
+                c['urgent'] and c['spoken'] >= 0 and not c.get('spoken_urgent') for c in candidates)):
             t = max(candidates, key=lambda t: (
                 t.get('urgent', False),
                 HAZARD_PRIORITY.get(t['object']['label'], 1),
@@ -120,7 +131,8 @@ class ObstacleTracker:
                 now < self.find_chair_until and t['object']['label'] == 'chair',
                 t['object']['area_ratio'],
             ))
-            t.update(spoken=now, spoken_area=t['object']['area_ratio'], position=t['object']['position'])
+            t.update(spoken=now, spoken_area=t['object']['area_ratio'], position=t['object']['position'],
+                     spoken_urgent=bool(t.get('urgent')))
             self.sequence += 1
             self.last_alert = now
             obj = t['object']

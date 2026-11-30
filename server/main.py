@@ -44,7 +44,9 @@ log = logging.getLogger('worldlens')
 DEVICE_PATTERN = r'^[A-Za-z0-9_-]{1,64}$'
 MAX_ACTIVE_DEVICES = 6
 LIVE_DETECTION_MAX_AGE_SECONDS = 3
-DEPTH_HISTORY = 6
+DEPTH_HISTORY = 10  # covers LIVE_DETECTION_MAX_AGE_SECONDS at the GPU analysis rate
+# Visual memory keeps at most one analysed frame per this interval, whatever the analysis rate.
+PERSIST_INTERVAL_SECONDS = 1.0
 BUILD = '2026-11-14-r3'  # reported in every answer so a stale server process is obvious
 Image.MAX_IMAGE_PIXELS = 16_000_000
 
@@ -268,6 +270,16 @@ class Service:
             result['bitrate_scope'] = 'JPEG request payload'
         return result
 
+    def analysis_interval(self):
+        """Seconds between live detector samples per camera.
+
+        ANALYSIS_INTERVAL_SECONDS overrides. Default: 1/3 s on a GPU, where YOLO-World takes a few
+        tens of milliseconds, so an obstacle is confirmed (two sightings) in under a second; 1 s on a CPU.
+        """
+        if self.settings.analysis_interval is not None:
+            return self.settings.analysis_interval
+        return 1/3 if getattr(self.analyzer, 'device', None) == 'cuda' else 1.0
+
     def current_detection_snapshot(self, device, now=None):
         now = time.time() if now is None else now
         st = self.devices.get(device, {})
@@ -341,6 +353,10 @@ class Service:
             # actually contains the object (each frame keeps its own image and boxes together).
             self.depth_history.setdefault(device, collections.deque(maxlen=DEPTH_HISTORY)).append(self.depth_frames[device])
             st['analyzed_at'] = ts
+            # Live alerts may analyse several frames a second; visual memory still keeps at most
+            # one frame per PERSIST_INTERVAL_SECONDS so storage and OCR load do not grow with it.
+            if not force and ts-self.saved_at.get(device, 0) < PERSIST_INTERVAL_SECONDS:
+                return None
         frame_id = uuid.uuid4().hex
         path = self.settings.data_dir/'frames'/f'{frame_id}.jpg'
         f = {'id':frame_id,'device':device,'ts':ts,'path':str(path),'ocr':ocr,'objects':objects,
@@ -683,7 +699,7 @@ class Service:
             # The same read-only RGB image fans out to preview and the existing
             # analysis sampler. Raw evidence JPEG encoding is deferred until asked.
             self.latest[device] = (RawImage(image), received_at)
-            if received_at - preview.sampled_at >= 1 and self.ready:
+            if received_at - preview.sampled_at >= self.analysis_interval() and self.ready:
                 preview.sampled_at = received_at
                 try:
                     capture = image.info.get('worldlens_frame', {})
@@ -1240,7 +1256,7 @@ def create_app(settings=None):
             st['capture'] = image.info['worldlens_frame']
         service.latest[device] = jpeg, now
         service.live_preview(device).submit_image(image, now)
-        if now-st['sampled_at'] >= 1:
+        if now-st['sampled_at'] >= service.analysis_interval():
             st['sampled_at'] = now
             service.sample(device, image, now, (heading, session) if heading is not None else None)
         return {'received': st['received'], 'saved': st['saved']}

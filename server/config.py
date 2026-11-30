@@ -45,6 +45,10 @@ class Settings:
     depth_timeout: float = field(default_factory=lambda: min(15, max(1, float(os.getenv('DEPTH_TIMEOUT_SECONDS', '8')))))
     depth_max_age: float = field(default_factory=lambda: min(5, max(1, float(os.getenv('DEPTH_MAX_AGE_SECONDS', '3')))))
     # Only set after measuring real distances (scripts/calibrate_depth.py). 1.0 = the model's own meters.
+    # Seconds between live detector samples; None = 1/3 s on a GPU, 1 s on a CPU (server/main.py).
+    analysis_interval: float | None = field(default_factory=lambda: (
+        min(5.0, max(.1, float(os.environ['ANALYSIS_INTERVAL_SECONDS'])))
+        if os.getenv('ANALYSIS_INTERVAL_SECONDS', '').strip() else None))
     # None = use the loaded depth model's measured correction (server/depth.py DEFAULT_SCALE).
     # Set DEPTH_SCALE only from a tape-measure calibration of your own phone (scripts/calibrate_depth.py).
     depth_scale: float | None = field(default_factory=lambda: (

@@ -39,7 +39,7 @@ final class SpeechQueue {
 
     static final int PART_CHARS = 220;
     static final long INFO_REPEAT_MS = 30_000;
-    static final long INFO_GAP_MS = 8_000;
+    static final long INFO_GAP_MS = 5_000; // the server already spaces alerts >= 4 s apart
     static final long STALL_MS = 4_000;
     static final int MAX_ERRORS = 2;
 

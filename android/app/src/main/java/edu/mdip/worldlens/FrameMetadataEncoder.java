@@ -14,6 +14,7 @@ final class FrameMetadataEncoder implements VideoEncoderFactory {
     static final byte[] UUID = "WorldLensFrame01".getBytes(StandardCharsets.US_ASCII);
     private final VideoEncoderFactory delegate;
     private final ConcurrentHashMap<Long, byte[]> frames = new ConcurrentHashMap<>();
+    private long misses;
     FrameMetadataEncoder(VideoEncoderFactory delegate) { this.delegate = delegate; }
     void remember(long timestampNs, byte[] metadata) {
         if (frames.size() >= 48) frames.clear(); // encoded/dropped captures cannot accumulate
@@ -57,7 +58,12 @@ final class FrameMetadataEncoder implements VideoEncoderFactory {
         public VideoCodecStatus initEncode(Settings settings, Callback callback) {
             return encoder.initEncode(settings, (image, info) -> {
                 byte[] metadata = frames.remove(image.captureTimeNs / 1_000_000L);
-                if (metadata == null) { callback.onEncodedFrame(image, info); return; }
+                if (metadata == null) {
+                    // Without metadata the server rejects WebRTC after 8 s; make the cause visible in logcat.
+                    if (++misses % 30 == 1) Logging.w("WorldLensRtc", "encoded frame without metadata: captureTimeNs="
+                            + image.captureTimeNs + " pending=" + frames.keySet() + " misses=" + misses);
+                    callback.onEncodedFrame(image, info); return;
+                }
                 byte[] header = sei(metadata);
                 ByteBuffer original = image.buffer.duplicate();
                 ByteBuffer combined = ByteBuffer.allocateDirect(header.length + original.remaining());

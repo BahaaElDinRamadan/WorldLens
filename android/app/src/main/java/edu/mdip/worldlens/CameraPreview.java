@@ -41,6 +41,10 @@ final class CameraPreview implements VideoSink, SensorEventListener, AutoCloseab
     private final TransportPolicy policy = new TransportPolicy();
     private final VideoSource rtcSource;
     private final VideoTrack rtcTrack;
+    // Camera timestamps can use a different clock (e.g. boot time on Samsung) than WebRTC's.
+    // WebRTC then rewrites "future" timestamps, so the encoder never finds the frame's metadata by
+    // timestamp. Translating to WebRTC's own clock first keeps the two in step.
+    private final TimestampAligner aligner = new TimestampAligner();
     private volatile PeerConnection peer;
     private volatile String session;
     private volatile boolean closed;
@@ -274,7 +278,7 @@ final class CameraPreview implements VideoSink, SensorEventListener, AutoCloseab
         if (transport == TransportPolicy.Source.WEBRTC) {
             try {
                 JSONObject data = metadata(frame, current, true);
-                VideoFrame upright = upright(frame);
+                VideoFrame upright = upright(frame, aligner.translateTimestamp(frame.getTimestampNs()));
                 try {
                     metadataEncoder.remember(upright.getTimestampNs(), data.toString().getBytes(StandardCharsets.UTF_8));
                     if (!closed && policy.source() == transport && current.equals(session))
@@ -315,11 +319,11 @@ final class CameraPreview implements VideoSink, SensorEventListener, AutoCloseab
             });
         } catch (RejectedExecutionException ignored) { frame.release(); busy.set(false); }
     }
-    private static VideoFrame upright(VideoFrame frame) {
+    private static VideoFrame upright(VideoFrame frame, long timestampNs) {
         int rotation = frame.getRotation();
         if (rotation == 0) {
             frame.getBuffer().retain();
-            return new VideoFrame(frame.getBuffer(), 0, frame.getTimestampNs());
+            return new VideoFrame(frame.getBuffer(), 0, timestampNs);
         }
         VideoFrame.I420Buffer input = frame.getBuffer().toI420();
         int width = input.getWidth(), height = input.getHeight();
@@ -328,7 +332,7 @@ final class CameraPreview implements VideoSink, SensorEventListener, AutoCloseab
             YuvHelper.I420Rotate(input.getDataY(), input.getStrideY(), input.getDataU(), input.getStrideU(),
                     input.getDataV(), input.getStrideV(), output.getDataY(), output.getStrideY(),
                     output.getDataU(), output.getStrideU(), output.getDataV(), output.getStrideV(), width, height, rotation);
-            return new VideoFrame(output, 0, frame.getTimestampNs());
+            return new VideoFrame(output, 0, timestampNs);
         } catch (RuntimeException error) { output.release(); throw error; }
         finally { input.release(); }
     }

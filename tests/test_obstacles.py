@@ -529,3 +529,47 @@ def test_higher_risk_side_obstacle_takes_alert_priority():
     assert t.update([obj(40,'chair'),obj(0,'stairs')],100) is None
     event=t.update([obj(40,'chair'),obj(0,'stairs')],101)
     assert event['text']=='Stairs left.'
+
+
+def big(label, area, x=50):
+    """A centred object covering roughly `area` of a 100x100 view."""
+    side = (area ** .5) * 100
+    return spatialize([dict(label=label, confidence=.9, box=[x-side/2, 50-side/2, x+side/2, 50+side/2])], (100, 100))[0]
+
+
+def test_fast_sampling_confirms_a_person_in_under_a_second():
+    t = ObstacleTracker()
+    assert t.update([big('person', .3)], 100.0) is None
+    event = t.update([big('person', .3)], 100.33)
+    assert event and event['text'] == 'Person ahead.' and event['urgent']
+
+
+def test_approach_is_judged_over_about_a_second_at_any_sampling_rate():
+    # A door growing 0.10 -> 0.20 of the view over ~1 s is approaching, even though each
+    # 1/3 s step grows by less than the 25% that used to be measured frame-to-frame.
+    for step in (1/3, 1.0):
+        t = ObstacleTracker()
+        areas = [.10, .12, .14, .16, .18, .20] if step < 1 else [.10, .20]
+        urgent = False
+        for i, area in enumerate(areas):
+            event = t.update([big('door', area)], 100 + i*step)
+            urgent = urgent or bool(event and event['urgent'])
+        assert urgent, step
+
+
+def test_only_real_obstacles_become_urgent_by_approaching():
+    t = ObstacleTracker()
+    t.update([big('banana', .16)], 100.0)
+    event = t.update([big('banana', .30)], 100.5)
+    assert event is None or not event['urgent']
+
+
+def test_analysis_interval_is_faster_on_gpu_and_configurable(tmp_path, monkeypatch):
+    service = object.__new__(Service)
+    service.settings = Settings(data_dir=tmp_path, analysis_interval=None)
+    service.analyzer = SimpleNamespace(device='cuda')
+    assert service.analysis_interval() == pytest.approx(1/3)
+    service.analyzer = SimpleNamespace(device='cpu')
+    assert service.analysis_interval() == 1.0
+    service.settings = Settings(data_dir=tmp_path, analysis_interval=.5)
+    assert service.analysis_interval() == .5

@@ -1042,7 +1042,7 @@ public class MainActivity extends Activity {
                     }
                     boolean guidance = "guidance".equals(kind);
                     boolean quiet = !transcribing && !visualPending && !urgentPending && !userSpeaking && !utteranceStarted
-                            && (guidance || android.os.SystemClock.elapsedRealtime() - lastSpeechEnd > 6000);
+                            && (guidance || android.os.SystemClock.elapsedRealtime() - lastSpeechEnd > 4000);
                     if (!quiet || (!guidance && !talk.acceptsInfo(cue))) {
                         Log.d(TAG, "alert: object announcement suppressed \"" + cue + "\" (busy, repeated or conversation in progress)");
                         return;
