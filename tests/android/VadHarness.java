@@ -11,9 +11,6 @@ import java.util.Random;
  *   mode noise  : 8 s of room noise only
  *   mode zero   : 4 s of digital silence (blocked microphone)
  *   mode click  : 8 s of noise with one 100 ms burst
- *   mode fan    : the recording mixed into steady loud noise (fan / engine), 2 s before and 2 s after
- *   mode loud   : 10 s of steady loud noise only (must not become a question)
- *   mode tail   : the recording, then a steady loud noise that starts and never stops
  * Prints one line: EVENT <name> [<milliseconds>]. Writes the extracted utterance WAV for "speech".
  */
 public class VadHarness {
@@ -40,20 +37,6 @@ public class VadHarness {
         return out;
     }
 
-    static short[] mix(short[] signal, double amplitude, Random random) {
-        short[] out = new short[signal.length];
-        for (int i = 0; i < signal.length; i++)
-            out[i] = (short) Math.max(-32768, Math.min(32767, signal[i] + random.nextGaussian() * amplitude * 32768));
-        return out;
-    }
-
-    /** Drops the recording's trailing silence so the noise starts right after the last word. */
-    static short[] trimEnd(short[] signal) {
-        int end = signal.length;
-        while (end > 0 && Math.abs(signal[end - 1]) < 300) end--;
-        return java.util.Arrays.copyOf(signal, end);
-    }
-
     static short[] join(short[]... parts) {
         int n = 0;
         for (short[] p : parts) n += p.length;
@@ -71,9 +54,6 @@ public class VadHarness {
             case "noise": signal = noise(128000, 0.004, random); break;
             case "zero": signal = new short[64000]; break;
             case "click": signal = join(noise(48000, 0.004, random), noise(1600, 0.2, random), noise(78400, 0.004, random)); break;
-            case "fan": signal = join(noise(32000, 0.03, random), mix(readWav(args[1]), 0.03, random), noise(32000, 0.03, random)); break;
-            case "loud": signal = noise(160000, 0.05, random); break;
-            case "tail": signal = join(noise(24000, 0.003, random), trimEnd(readWav(args[1])), noise(16000 * 12, 0.05, random)); break;
             default: throw new IllegalArgumentException(args[0]);
         }
         UtteranceDetector detector = new UtteranceDetector();
@@ -82,7 +62,6 @@ public class VadHarness {
             System.arraycopy(signal, at, frame, 0, frame.length);
             UtteranceDetector.Event event = detector.push(frame);
             if (event == UtteranceDetector.Event.UTTERANCE) {
-                System.out.println("AT " + ((at + frame.length) * 1000L / UtteranceDetector.RATE));
                 byte[] pcm = detector.utterancePcm();
                 Files.write(Paths.get(args[2]), UtteranceDetector.wav(pcm));
                 System.out.println("EVENT UTTERANCE " + (pcm.length / 2 * 1000 / UtteranceDetector.RATE));

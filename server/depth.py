@@ -568,29 +568,12 @@ def reliable_objects(objects):
     return [o for o in objects if (o.get('confidence') or 0) >= max(.25, .6 * best[o['label']])]
 
 
-def needs_clarification(question, objects):
-    """Several candidates in different places (a chair left and a chair right) need a choice.
-
-    Several boxes of the same kind in the same place are one thing split by the detector (seen live:
-    "How far is the wall?" and "How far is the person?" were answered "Which object do you mean?").
-    The nearest of them is answered, the conservative reading for a blind user.
-    """
-    if len(objects) <= 1 or CLOSEST_Q.search(normalize(question)):
-        return False
-    return len({(o.get('label'), o.get('position')) for o in objects}) > 1
-
-
-SPOKEN_DISTANCE = {'en': '{name}, about {value} meters.', 'fr': '{name}, environ {value} mètres.',
-                   'ar': '{name}، حوالي {value} متر.'}
-
-
 def distance_reply(question, measurement, lang):
     measured = reliable_objects(select_objects(question, measurement.get('objects', [])))
     from .guidance import OBJECT_NAME
     q = normalize(question)
     unspecified = not (OBJECT_NAME.search(q) or CLOSEST_Q.search(q) or CENTER_Q.search(q) or LEFT_Q.search(q) or RIGHT_Q.search(q))
-    ambiguous = unspecified or measurement.get('error') == 'ambiguous object reference' or needs_clarification(question, measured)
-    spoken = None
+    ambiguous = unspecified or measurement.get('error') == 'ambiguous object reference' or (len(measured) > 1 and not CLOSEST_Q.search(normalize(question)))
     if ambiguous:
         text = {'en': 'Which object do you mean? Specify its kind and left, right or center, or ask for the closest one.',
                 'fr': 'De quel objet parlez-vous ? Précisez son type et sa position, ou demandez le plus proche.',
@@ -608,9 +591,7 @@ def distance_reply(question, measurement, lang):
         text = {'en': f'{name.capitalize()}: approximately {value} meters from the camera. Indoor estimate; it may be inaccurate and does not establish a safe path.',
                 'fr': f'{name.capitalize()} : environ {value} mètres de la caméra. Estimation en intérieur, pouvant être inexacte ; elle ne garantit pas un passage sûr.',
                 'ar': f'{name}: على مسافة تقريبية {value} متر من الكاميرا. تقدير داخل المبنى وقد يكون غير دقيق ولا يؤكد أن الطريق آمن.'}[lang]
-        # The screen keeps the full caveat; speaking it after every number took about 4 s per answer.
-        spoken = SPOKEN_DISTANCE[lang].format(name=name.capitalize() if lang != 'ar' else name, value=value)
-    return {'text': text, 'spoken_text': spoken or text, 'speech_lang': lang, 'text_direction': 'rtl' if lang == 'ar' else 'auto',
+    return {'text': text, 'spoken_text': text, 'speech_lang': lang, 'text_direction': 'rtl' if lang == 'ar' else 'auto',
             'engine': ('YOLO-World + Depth Anything V2 Metric Indoor '
                        + ('Large' if 'Large' in str(measurement.get('model', '')) else 'Small'))
                       if measured and not measurement.get('error') and not ambiguous else 'distance unavailable',

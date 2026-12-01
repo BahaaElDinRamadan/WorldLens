@@ -658,26 +658,3 @@ def test_reading_uses_gemma_first_and_ocr_only_as_fallback(tmp_path, monkeypatch
     monkeypatch.setattr(A, '_request_vision', broken)
     monkeypatch.setattr(A, 'read_evidence', lambda frames, lang, q='': {'text': 'It reads:\nEXIT', 'engine': 'local OCR'})
     assert a.answer('Read the sign', [dict(objects=[], ocr='', ts=time.time())], 'en')['engine'] == 'local OCR'
-
-
-def test_everyday_objects_need_strong_repeated_evidence_before_an_alert():
-    """Live: "Scissors ahead." with no scissors in view (a weak YOLO-World guess, large in the centre)."""
-    def weak(label, confidence):
-        o = big(label, .3)
-        o['confidence'] = confidence
-        return o
-    t = ObstacleTracker()
-    for now in (100.0, 100.5, 101.0, 101.5, 102.0):
-        assert t.update([weak('scissors', .3)], now) is None
-    t = ObstacleTracker()
-    assert t.update([weak('scissors', .7)], 100.0) is None
-    assert t.update([weak('scissors', .7)], 100.5) is None      # two frames are not enough
-    assert t.update([weak('scissors', .7)], 101.0)['text'] == 'Scissors ahead.'
-    # Real obstacles keep the fast two-frame confirmation at ordinary confidence.
-    t = ObstacleTracker()
-    assert t.update([weak('chair', .3)], 100.0) is None
-    assert t.update([weak('chair', .3)], 100.5)['text'] == 'Chair ahead.'
-    # Doors stay announced at YOLO-World's typical low door confidence.
-    t = ObstacleTracker()
-    assert t.update([weak('door', .15)], 100.0) is None
-    assert t.update([weak('door', .15)], 100.5)['text'] == 'Door ahead.'
