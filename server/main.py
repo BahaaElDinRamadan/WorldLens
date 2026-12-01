@@ -31,7 +31,7 @@ from .database import Database
 from .analysis import Analyzer
 from .obstacles import HAZARD_PRIORITY
 from concurrent.futures import ThreadPoolExecutor
-from .depth import reliable_objects, CLOSEST_Q, DepthEstimator, wants_distance, select_objects, distance_reply, CENTER_Q, wants_door_state, door_reply, DOOR_LABELS, DOOR_CHECK_PROMPT, combine_door, door_state_reply
+from .depth import reliable_objects, CLOSEST_Q, DepthEstimator, wants_distance, select_objects, distance_reply, needs_clarification, CENTER_Q, wants_door_state, door_reply, DOOR_LABELS, DOOR_CHECK_PROMPT, combine_door, door_state_reply
 from .privacy import get_privacy, FacePrivacy, PrivacyError, ProtectedImage
 from .preview import LivePreview, RawImage
 from .streaming import IncomingRate, frame_metadata, validate_metadata
@@ -479,7 +479,7 @@ class Service:
             measurement = {'error': 'no current aligned camera detection'}
         else:
             objects = reliable_objects(select_objects(data.question, frame['objects']))
-            if len(objects) > 1 and not CLOSEST_Q.search(data.question):
+            if needs_clarification(data.question, objects):
                 measurement = {'error': 'ambiguous object reference'}
             else:
                 measurement = await asyncio.to_thread(

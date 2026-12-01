@@ -279,9 +279,24 @@ def test_distance_answer_uses_the_confident_detection_not_the_nearest_weak_one()
     objects = [dict(label='chair', confidence=.68, distance_m=12.1), dict(label='chair', confidence=.34, distance_m=8.7),
                dict(label='chair', confidence=.25, distance_m=13.6)]
     assert '12.1' in distance_reply('How far is the chair?', {'objects': objects}, 'en')['text']
-    both = [dict(label='chair', confidence=.68, distance_m=3.0), dict(label='chair', confidence=.55, distance_m=2.0)]
+    both = [dict(label='chair', confidence=.68, distance_m=3.0, position='left'),
+            dict(label='chair', confidence=.55, distance_m=2.0, position='right')]
     assert 'Which object' in distance_reply('How far is the chair?', {'objects': both}, 'en')['text']
     assert '2.0' in distance_reply('How far is the closest chair?', {'objects': both}, 'en')['text']
+
+
+def test_one_object_split_into_several_boxes_answers_the_nearest_part_briefly():
+    """Live: "How far is the wall?" got "Which object do you mean?" because the wall was two boxes."""
+    from server.depth import distance_reply, needs_clarification
+    wall = [dict(label='wall', confidence=.6, distance_m=3.4, position='center'),
+            dict(label='wall', confidence=.5, distance_m=3.0, position='center')]
+    reply = distance_reply('How far is the wall?', {'objects': wall, 'model': 'Large'}, 'en')
+    assert '3.0' in reply['text'] and 'Which object' not in reply['text']
+    # The screen keeps the caveat; the voice says only the number (it took ~4 s to speak every time).
+    assert 'safe path' in reply['text'] and reply['spoken_text'] == 'Wall, about 3.0 meters.'
+    assert distance_reply('A quelle distance est le mur ?', {'objects': wall}, 'fr')['spoken_text'].endswith('environ 3.0 mètres.')
+    assert not needs_clarification('How far is the wall?', wall)
+    assert needs_clarification('How far is the chair?', [dict(label='chair', position='left'), dict(label='chair', position='right')])
 
 
 def test_slow_image_model_still_answers_overview_questions_with_gemma(tmp_path, monkeypatch):
