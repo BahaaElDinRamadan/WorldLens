@@ -216,7 +216,7 @@ public class MainActivity extends Activity {
         gesturePad.setPadding(dp(16), dp(16), dp(16), dp(16));
         gesturePad.setBackground(rounded(c.bg, c.line, 18));
         gestures = new TapGestures(dp(80), dp(24));
-        gesturePad.setOnTouchListener((v, e) -> onPadTouch(e));
+        gesturePad.setOnTouchListener((v, e) -> onPadTouch(v, e));
         gesturePad.setOnClickListener(v -> onGesture(TapGestures.Gesture.DOUBLE_TAP)); // TalkBack: double-tap = click
         assistantPanel.addView(gesturePad, new LinearLayout.LayoutParams(-1, dp(280)));
         listen = big(primary(button("Tap to talk", v -> toggleListening())), 72, 22);
@@ -442,9 +442,12 @@ public class MainActivity extends Activity {
         TapGestures.Gesture done = gestures.settle(SystemClock.uptimeMillis());
         if (done != null) onGesture(done);
     };
-    private boolean onPadTouch(android.view.MotionEvent e) {
+    private boolean onPadTouch(View pad, android.view.MotionEvent e) {
         switch (e.getActionMasked()) {
             case android.view.MotionEvent.ACTION_DOWN:
+                // The screen is in a ScrollView, which would take vertical swipes as page scrolls
+                // (cancelling them here). Keep the whole touch on the pad.
+                pad.getParent().requestDisallowInterceptTouchEvent(true);
                 handler.removeCallbacks(settleTaps);
                 gestures.down(e.getX(), e.getY(), e.getEventTime());
                 return true;
