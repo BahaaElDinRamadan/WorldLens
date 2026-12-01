@@ -20,6 +20,8 @@ MAX_AUDIO_BYTES = 5 * 1024 * 1024
 # questions are often mislabelled (for example French "Lis ce texte" as
 # English or Welsh). WorldLens only supports en/fr/ar, so choose among those.
 HINT_TOLERANCE = 0.6
+# Automatic mode: the app's current language is only a mild preference, so a real switch still works.
+AUTO_HINT_TOLERANCE = 0.8
 # When the best candidate is this unsure, trust the language chosen in the app.
 UNSURE = 0.5
 
@@ -133,7 +135,7 @@ def get_speech_model():
     return WhisperModel(name, device='cpu', compute_type='int8')
 
 
-def choose_language(probabilities, hint=None):
+def choose_language(probabilities, hint=None, tolerance=HINT_TOLERANCE):
     """Pick en/fr/ar from Whisper's language probabilities.
 
     `probabilities` is an iterable of (language, probability). The user's
@@ -145,12 +147,17 @@ def choose_language(probabilities, hint=None):
         if code in scores:
             scores[code] = max(scores[code], float(probability))
     best = max(scores, key=scores.get)
-    if hint in scores and (scores[hint] >= scores[best] * HINT_TOLERANCE or scores[best] < UNSURE):
+    if hint in scores and (scores[hint] >= scores[best] * tolerance or scores[best] < UNSURE):
         return hint, scores[hint], scores
     return best, scores[best], scores
 
 
-def transcribe_audio(audio_bytes, suffix=".webm", hint=None):
+def transcribe_audio(audio_bytes, suffix=".webm", hint=None, force=False):
+    """force: decode in `hint` without guessing the language (the user chose it in the app).
+
+    Seen live with automatic detection: short English questions with an accent were guessed as
+    Arabic or French and written as nonsense ("wall" -> "وول"), and the app language kept flipping.
+    """
     if not audio_bytes:
         raise ValueError("Empty audio recording")
 
@@ -207,12 +214,17 @@ def transcribe_audio(audio_bytes, suffix=".webm", hint=None):
     # encoding; measured under live load a *separate* detection pass cost 1.2-1.4 s of a 3 s request.
     # Only when its own top language differs from the supported choice (en/fr/ar, app language as
     # tie-breaker) is the audio decoded a second time in the chosen language.
-    text, info = run(None, PROMPTS.get(hint))
-    probabilities = info.all_language_probs or [(info.language, info.language_probability)]
-    language, confidence, scores = choose_language(probabilities, hint)
-    timing['rerun'] = language != info.language
-    if timing['rerun']:
-        text, info = run(language, PROMPTS[language])
+    if force and hint in PROMPTS:
+        text, info = run(hint, PROMPTS[hint])
+        language, confidence, scores = hint, 1.0, {hint: 1.0}
+        timing['forced'] = hint
+    else:
+        text, info = run(None, PROMPTS.get(hint))
+        probabilities = info.all_language_probs or [(info.language, info.language_probability)]
+        language, confidence, scores = choose_language(probabilities, hint, AUTO_HINT_TOLERANCE)
+        timing['rerun'] = language != info.language
+        if timing['rerun']:
+            text, info = run(language, PROMPTS[language])
     timing['transcribe_ms'] = round((time.perf_counter() - tick) * 1000)
     timing['total_ms'] = round((time.perf_counter() - started) * 1000)
     if text and looks_hallucinated(text):

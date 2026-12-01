@@ -56,6 +56,11 @@ public final class GestureHarness {
         check(VoiceCommands.match("What is in front of me?") == null, "question");
         check(VoiceCommands.match("Can you tell me if the alerts on my phone said anything about the door ahead") == null, "long question");
         check(VoiceCommands.match("Read the text") == null, "reading question");
+        check(VoiceCommands.match("Switch to English.") == Command.LANG_EN, "switch to english");
+        check(VoiceCommands.match("Parle en français") == Command.LANG_FR, "fr french");
+        check(VoiceCommands.match("تكلم بالعربي") == Command.LANG_AR, "ar arabic");
+        check(VoiceCommands.match("Automatic language") == Command.LANG_AUTO, "auto language");
+        check(VoiceCommands.match("Read it in English") == null, "translation request is a question");
         System.out.println("ok");
     }
 }
