@@ -410,13 +410,6 @@ public class MainActivity extends Activity {
                 case STOP_LISTENING: pauseListening(); return true;
                 case STOP_SPEAKING: if (talk != null) talk.reset(); scheduleListening(); return true;
                 case GESTURES: speak(gestureHelp(), lang()); return true;
-                case LANG_EN: lockLanguage(0); return true;
-                case LANG_FR: lockLanguage(1); return true;
-                case LANG_AR: lockLanguage(2); return true;
-                case LANG_AUTO:
-                    autoLanguage.setChecked(true);
-                    speak(local("Automatic language on.", "Langue automatique activée.", "تم تفعيل اللغة التلقائية."), lang());
-                    return true;
             }
         }
         String cmd = text.toLowerCase(Locale.ROOT).replaceAll("[.!?؟]+$", "").trim();
@@ -441,13 +434,6 @@ public class MainActivity extends Activity {
         }
         speak(local("Done.","Compris.","تم."), lang());
         return true;
-    }
-    /** A spoken "switch to English/French/Arabic": that language is used for every question until changed. */
-    private void lockLanguage(int position) {
-        autoLanguage.setChecked(false);
-        language.setSelection(position);
-        speak(local("English. I will keep listening in English.", "Français. Je continue d’écouter en français.",
-                "العربية. سأستمر بالاستماع بالعربية."), lang());
     }
     // ---------- Blind-friendly controls: gestures on the large pad, natural voice commands ----------
     private TextView gesturePad;
@@ -1322,9 +1308,7 @@ public class MainActivity extends Activity {
         recognizing = true;
         utteranceStarted = false;
         // Auto: Whisper detects the spoken language; otherwise the chosen language is preferred.
-        // Chosen language: used as is. Automatic: the current language is preferred unless Whisper
-        // clearly hears another one (live, accented English was guessed as Arabic or French).
-        final String hint = autoLanguage.isChecked() ? lang() + "&auto=1" : lang();
+        final String hint = autoLanguage.isChecked() ? "" : lang();
         voice = new VoiceCapture(new VoiceCapture.Listener() {
             public void onListening() {
                 runOnUiThread(() -> { if (recognizing) buzz(TICK); if (recognizing) status.setText(local("Listening. Ask your question.", "\u00c0 l\u2019\u00e9coute. Posez votre question.", "\u0623\u0633\u062a\u0645\u0639. \u0627\u0637\u0631\u062d \u0633\u0624\u0627\u0644\u0643.")); });
@@ -1355,7 +1339,7 @@ public class MainActivity extends Activity {
         tUpload = android.os.SystemClock.elapsedRealtime();
         transcriber.execute(() -> {
             try {
-                JSONObject result = session.upload("transcribe?lang=" + hint, "question.wav", "audio/wav", wav);
+                JSONObject result = session.upload(hint.isEmpty() ? "transcribe" : "transcribe?lang=" + hint, "question.wav", "audio/wav", wav);
                 runOnUiThread(() -> transcribed(session, result, started));
             } catch (Exception ex) {
                 runOnUiThread(() -> transcriptionFailed(session, ex));

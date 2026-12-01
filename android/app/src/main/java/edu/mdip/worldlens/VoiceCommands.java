@@ -10,8 +10,7 @@ import java.util.Locale;
  * alerts" works, but a real question that merely mentions alerts is not taken as a command.
  */
 final class VoiceCommands {
-    enum Command { OPTIONS, ALERTS_OFF, ALERTS_ON, STOP_LISTENING, STOP_SPEAKING, GESTURES,
-                   LANG_EN, LANG_FR, LANG_AR, LANG_AUTO }
+    enum Command { OPTIONS, ALERTS_OFF, ALERTS_ON, STOP_LISTENING, STOP_SPEAKING, GESTURES }
 
     static final int MAX_WORDS = 6;
 
@@ -33,23 +32,6 @@ final class VoiceCommands {
         {Command.STOP_SPEAKING, new String[]{
             "stop speaking", "stop talking", "be quiet", "arrete de parler", "tais toi",
             "توقف عن الكلام", "اسكت"}},
-        // Language: these lock the language (no more automatic guessing) until "automatic language".
-        // Bare words like "in English" are left out: "read it in English" is a question.
-        {Command.LANG_EN, new String[]{
-            "switch to english", "change to english", "speak english", "speak in english", "english language",
-            "passe en anglais", "parle anglais", "parle en anglais",
-            "بالانجليزي", "بالانجليزية", "تكلم انجليزي", "تكلم بالانجليزي", "اللغة الانجليزية"}},
-        {Command.LANG_FR, new String[]{
-            "switch to french", "change to french", "speak french", "speak in french", "french language",
-            "passe en francais", "parle francais", "parle en francais",
-            "بالفرنسي", "بالفرنسية", "تكلم فرنسي", "تكلم بالفرنسي", "اللغة الفرنسية"}},
-        {Command.LANG_AR, new String[]{
-            "switch to arabic", "change to arabic", "speak arabic", "speak in arabic", "arabic language",
-            "passe en arabe", "parle arabe", "parle en arabe",
-            "بالعربي", "بالعربية", "تكلم عربي", "تكلم بالعربي", "اللغة العربية"}},
-        {Command.LANG_AUTO, new String[]{
-            "automatic language", "detect my language", "detect the language", "language automatic",
-            "langue automatique", "detecte ma langue", "لغة تلقائية", "اكتشف لغتي"}},
         {Command.GESTURES, new String[]{
             "gestures", "what are the gestures", "list the gestures", "commands", "list the commands",
             "gestes", "les gestes", "commandes", "les commandes", "الايماءات", "الاوامر"}},

@@ -31,7 +31,7 @@ from .database import Database
 from .analysis import Analyzer
 from .obstacles import HAZARD_PRIORITY
 from concurrent.futures import ThreadPoolExecutor
-from .depth import reliable_objects, CLOSEST_Q, DepthEstimator, wants_distance, select_objects, distance_reply, needs_clarification, CENTER_Q, wants_door_state, door_reply, DOOR_LABELS, DOOR_CHECK_PROMPT, combine_door, door_state_reply
+from .depth import reliable_objects, CLOSEST_Q, DepthEstimator, wants_distance, select_objects, distance_reply, CENTER_Q, wants_door_state, door_reply, DOOR_LABELS, DOOR_CHECK_PROMPT, combine_door, door_state_reply
 from .privacy import get_privacy, FacePrivacy, PrivacyError, ProtectedImage
 from .preview import LivePreview, RawImage
 from .streaming import IncomingRate, frame_metadata, validate_metadata
@@ -479,7 +479,7 @@ class Service:
             measurement = {'error': 'no current aligned camera detection'}
         else:
             objects = reliable_objects(select_objects(data.question, frame['objects']))
-            if needs_clarification(data.question, objects):
+            if len(objects) > 1 and not CLOSEST_Q.search(data.question):
                 measurement = {'error': 'ambiguous object reference'}
             else:
                 measurement = await asyncio.to_thread(
@@ -1047,10 +1047,7 @@ def create_app(settings=None):
     speech_lock = asyncio.Lock()
 
     @api.post('/transcribe')
-    async def transcribe(file: UploadFile = File(...), lang: str | None = Query(default=None, pattern='^(en|fr|ar)$'),
-                         auto: bool = False):
-        # lang alone: the user chose that language, so Whisper is told it (no guessing). With auto=1,
-        # lang is only the current language, preferred unless Whisper clearly hears another one.
+    async def transcribe(file: UploadFile = File(...), lang: str | None = Query(default=None, pattern='^(en|fr|ar)$')):
         from .speech import (
             transcribe_audio,
             MAX_AUDIO_BYTES
@@ -1096,8 +1093,7 @@ def create_app(settings=None):
                     transcribe_audio,
                     raw,
                     suffix,
-                    lang,
-                    bool(lang) and not auto
+                    lang
                 )
         except ValueError as exc:
             raise HTTPException(
