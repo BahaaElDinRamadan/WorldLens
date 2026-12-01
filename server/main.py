@@ -1047,7 +1047,10 @@ def create_app(settings=None):
     speech_lock = asyncio.Lock()
 
     @api.post('/transcribe')
-    async def transcribe(file: UploadFile = File(...), lang: str | None = Query(default=None, pattern='^(en|fr|ar)$')):
+    async def transcribe(file: UploadFile = File(...), lang: str | None = Query(default=None, pattern='^(en|fr|ar)$'),
+                         auto: bool = False):
+        # lang alone: the user chose that language, so Whisper is told it (no guessing). With auto=1,
+        # lang is only the current language, preferred unless Whisper clearly hears another one.
         from .speech import (
             transcribe_audio,
             MAX_AUDIO_BYTES
@@ -1093,7 +1096,8 @@ def create_app(settings=None):
                     transcribe_audio,
                     raw,
                     suffix,
-                    lang
+                    lang,
+                    bool(lang) and not auto
                 )
         except ValueError as exc:
             raise HTTPException(

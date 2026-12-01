@@ -82,12 +82,15 @@ def test_transcribe_failure_is_503_so_the_app_can_fall_back(client, monkeypatch)
 def test_recognized_question_is_submitted_and_answered_in_same_language(client, monkeypatch, lang, spoken):
     seen = {}
 
-    def fake(audio, suffix, hint=None):
-        seen['hint'], seen['suffix'] = hint, suffix
+    def fake(audio, suffix, hint=None, force=False):
+        seen['hint'], seen['suffix'], seen['force'] = hint, suffix, force
         return {'text': spoken, 'language': lang, 'supported': True}
     monkeypatch.setattr(speech, 'transcribe_audio', fake)
     heard = client.post(f'/api/transcribe?lang={lang}', files={'file': ('question.wav', wav_bytes(), 'audio/wav')}).json()
-    assert seen == {'hint': lang, 'suffix': '.wav'}
+    # A language chosen in the app is used as is, never guessed.
+    assert seen == {'hint': lang, 'suffix': '.wav', 'force': True}
+    client.post(f'/api/transcribe?lang={lang}&auto=1', files={'file': ('question.wav', wav_bytes(), 'audio/wav')})
+    assert seen['force'] is False and seen['hint'] == lang     # automatic: the current language is only preferred
     assert heard['text'] == spoken and heard['language'] == lang
     # The app submits exactly what was recognized.
     answer = client.post('/api/ask', json={'device': 'phone-1', 'question': heard['text'], 'lang': heard['language'], 'mode': 'live'})
