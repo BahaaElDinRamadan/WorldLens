@@ -297,6 +297,26 @@ def test_remembered_bed_turn_uses_same_session_heading(client, app):
     assert 'last seen' in ask() and 'Turn' not in ask()
 
 
+def test_remembered_object_turn_works_unplugged_over_webrtc(client, app):
+    """Live, unplugged (Wi-Fi, WebRTC): "Person last seen ahead, 9 seconds ago" and never a turn cue."""
+    frame = imported(client)
+    service = app.state.service
+    now = time.time()
+    obj = dict(label='bed',position='center',view_heading=170,pose_session='rtc-session')
+    with service.db.connect() as cur:
+        cur.execute("UPDATE frames SET source='camera',ts=%s,objects=%s WHERE id=%s",
+                    (now-20,json.dumps([obj]),frame['id']))
+    service.usb_sessions.pop('test-device', None)
+    service.rtc_sessions['test-device']='rtc-session'
+    st = service.status('test-device')
+    st.update(state='live',last_seen=now,heading=-150)
+    try:
+        text = client.post('/api/ask',json={'device':'test-device','question':'Where is the bed?'}).json()['text']
+        assert 'camera left' in text
+    finally:
+        service.rtc_sessions.pop('test-device', None)
+
+
 def test_location_vocabulary_and_tv_memory(client, app):
     from server.guidance import CLASSES, target_for
     for label in CLASSES:

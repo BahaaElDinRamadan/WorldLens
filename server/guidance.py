@@ -121,7 +121,9 @@ def locate(service,data,target):
         if live and place in ('left','right') and target!='person':
             words+=' '+cue_text(f'Turn the camera {place}.',lang)
         if (frame and age<=60 and st.get('state')=='live' and now-st.get('last_seen',0)<2
-            and obj.get('pose_session') and obj['pose_session']==service.usb_sessions.get(data.device)
+            # The current camera session, USB/HTTP or WebRTC: unplugged on Wi-Fi the phone streams
+            # over WebRTC, and checking only USB sessions silently dropped every turn cue.
+            and obj.get('pose_session') and obj['pose_session']==service.camera_session(data.device)
             and st.get('heading') is not None and not (live and place=='ahead')):
             cue=camera_turn(obj['view_heading'],obj.get('position'),st['heading'])
             if not live:
