@@ -20,6 +20,23 @@ APPROACH_AREA = .15
 # behaves the same whether frames are analysed once a second (CPU) or several times a second (GPU).
 APPROACH_WINDOW_SECONDS = 1.2
 INFO_COOLDOWN_SECONDS = 30  # The same stationary chair/door/table is not repeated.
+# Spoken alerts need stronger evidence than answers. Live, YOLO-World said "Scissors ahead" with no
+# scissors in view: everyday objects outside HAZARD_PRIORITY are rarely obstacles, so they must be
+# seen confidently in several frames. Doors keep their low detector threshold (.10): YOLO-World
+# scores real doors around .15 (datasets/scene-samples/door-open.jpg). Confidence is averaged over
+# the last frames of the track.
+ALERT_MIN_CONFIDENCE = .25
+DOOR_LABELS = {'door', 'doorway'}
+OTHER_MIN_CONFIDENCE = .50
+OTHER_MIN_HITS = 3
+
+
+def alert_worthy(track):
+    confidences = track.get('confidences') or [1.0]
+    mean = sum(confidences)/len(confidences)
+    if track['object']['label'] in HAZARD_PRIORITY or track['object']['label'] in DOOR_LABELS:
+        return track['hits'] >= 2 and (mean >= ALERT_MIN_CONFIDENCE or track['object']['label'] in DOOR_LABELS)
+    return track['hits'] >= OTHER_MIN_HITS and mean >= OTHER_MIN_CONFIDENCE
 
 
 def describe(objects):
@@ -79,7 +96,7 @@ class ObstacleTracker:
 
         Built only from tracks seen within the last 1.5 s, so it is never a replay of a stale event.
         """
-        live = [t for t in self.tracks if now-t['seen'] < 1.5 and t['hits'] >= 2 and not t.get('urgent')
+        live = [t for t in self.tracks if now-t['seen'] < 1.5 and alert_worthy(t) and not t.get('urgent')
                 and t['object']['label'] in HAZARD_PRIORITY]
         if not live:
             return None
@@ -104,7 +121,8 @@ class ObstacleTracker:
             history = [(ts, a) for ts, a in t.get('history', []) if now-ts <= APPROACH_WINDOW_SECONDS]
             reference = history[0][1] if history else t['object'].get('area_ratio', 0)
             expanding = area >= .06 and area >= 1.25 * reference
-            t.update(object=o, seen=now, hits=t['hits']+1, history=history+[(now, area)])
+            confidences = (t.get('confidences', []) + [o.get('confidence', 1.0)])[-3:]
+            t.update(object=o, seen=now, hits=t['hits']+1, history=history+[(now, area)], confidences=confidences)
             finding = now < self.find_chair_until and o['label'] == 'chair'
             center = o.get('position') == 'center'
             relevant = o['label'] in HAZARD_PRIORITY
@@ -119,7 +137,7 @@ class ObstacleTracker:
             # An object first announced as ordinary that turns urgent (e.g. approaching fast) is
             # escalated at once rather than waiting out the usual repeat gaps.
             escalation = t['urgent'] and t['spoken'] >= 0 and not t.get('spoken_urgent')
-            if (finding or central or side_hazard) and t['hits'] >= 2 and not quiet and (
+            if (finding or central or side_hazard) and alert_worthy(t) and not quiet and (
                     t['spoken'] < 0 or changed and now-t['spoken'] >= 5 or escalation):
                 candidates.append(t)
         if candidates and (now-self.last_alert >= 4 or any(

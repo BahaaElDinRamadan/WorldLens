@@ -147,3 +147,15 @@ def test_noise_hallucinations_are_discarded(text):
 ])
 def test_real_questions_are_kept(text):
     assert not speech.looks_hallucinated(text)
+
+
+@pytest.mark.parametrize('text,label,expected', [
+    ('what is the distance to the wall', 'ar', 'en'),       # seen live: English labelled Arabic
+    ('quelle est la distance du mur', 'ar', 'fr'),
+    ('كم يبعد الباب', 'en', 'ar'),
+    ('How far is the door?', 'en', 'en'),
+    ('', 'ar', 'ar'),
+])
+def test_language_label_follows_the_alphabet_heard(text, label, expected):
+    scores = {'en': .3, 'fr': .5 if label == 'ar' and 'mur' in text else .1, 'ar': .6}
+    assert speech.match_script(text, label, scores) == expected

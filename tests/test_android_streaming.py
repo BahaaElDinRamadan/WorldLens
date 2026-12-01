@@ -278,3 +278,45 @@ def test_blind_gestures_and_spoken_commands_on_jvm(tmp_path):
                             capture_output=True, text=True, encoding='utf-8')
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == 'ok'
+
+
+def _speech_like_wav(path, seconds=2.0, rate=16000):
+    """Noise shaped like speech: ~4 syllables a second with short gaps between them."""
+    import random, struct, math
+    random.seed(3)
+    samples = []
+    for i in range(int(seconds*rate)):
+        t = i/rate
+        envelope = math.sin(2*math.pi*2*t)**2          # sin^2 at 2 Hz = 4 syllables per second
+        samples.append(int(max(-32767, min(32767, random.gauss(0, 1)*0.15*envelope*32768))))
+    data = struct.pack('<%dh' % len(samples), *samples)
+    path.write_bytes(b'RIFF' + struct.pack('<I', 36+len(data)) + b'WAVEfmt ' + struct.pack('<IHHIIHH', 16, 1, 1, rate, rate*2, 2, 16)
+                     + b'data' + struct.pack('<I', len(data)) + data)
+
+
+def test_voice_detector_handles_noisy_rooms_on_jvm(tmp_path):
+    """Live, hands-free noise counted as speech and held the microphone open until the 12 s limit."""
+    javac, java = shutil.which('javac'), shutil.which('java')
+    if not javac or not java:
+        pytest.skip('JDK required for the JVM harness')
+    sources = ROOT/'android/app/src/main/java/edu/mdip/worldlens'
+    subprocess.run([javac, '-encoding', 'UTF-8', '-d', str(tmp_path), str(sources/'UtteranceDetector.java'),
+                    str(ROOT/'tests/android/VadHarness.java')], check=True)
+    question = tmp_path/'question.wav'
+    _speech_like_wav(question)
+
+    def run(mode):
+        out = subprocess.run([java, '-cp', str(tmp_path), 'edu.mdip.worldlens.VadHarness', mode, str(question), str(tmp_path/'out.wav')],
+                             capture_output=True, text=True, check=True).stdout.split()
+        at = int(out[out.index('AT')+1]) if 'AT' in out else None
+        heard = int(out[-1]) if out[-2:-1] == ['UTTERANCE'] else None
+        return at, heard, out
+
+    at, heard, out = run('speech')                 # quiet room: unchanged
+    assert heard and 1800 <= heard <= 3000, out
+    at, heard, out = run('fan')                    # question over a steady fan: heard, not lost
+    assert heard and heard <= 3000, out
+    at, heard, out = run('tail')                   # noise starts right after the question
+    assert heard and heard <= 3000 and at <= 1500 + 2000 + 2000, out
+    assert 'UTTERANCE' not in run('loud')[2]       # steady loud noise alone is never a question
+    assert 'UTTERANCE' not in run('noise')[2]

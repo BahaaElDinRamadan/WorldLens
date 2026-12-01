@@ -1,6 +1,7 @@
 
 import logging
 import os
+import re
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -150,6 +151,25 @@ def choose_language(probabilities, hint=None):
     return best, scores[best], scores
 
 
+ARABIC_LETTER = re.compile(r'[؀-ۿ]')
+LATIN_LETTER = re.compile(r'[A-Za-zÀ-ɏ]')
+
+
+def match_script(text, language, scores):
+    """Correct the language label when it contradicts the alphabet of the words heard.
+
+    Seen live: "what is the distance to the wall" came back labelled Arabic (short clip, Arabic
+    selected in the app), so the answer was spoken in Arabic. Latin text is never Arabic and
+    Arabic text is never English or French.
+    """
+    arabic, latin = len(ARABIC_LETTER.findall(text)), len(LATIN_LETTER.findall(text))
+    if language == 'ar' and latin > arabic:
+        return 'fr' if scores.get('fr', 0) > scores.get('en', 0) else 'en'
+    if language != 'ar' and arabic > latin:
+        return 'ar'
+    return language
+
+
 def transcribe_audio(audio_bytes, suffix=".webm", hint=None):
     if not audio_bytes:
         raise ValueError("Empty audio recording")
@@ -220,6 +240,10 @@ def transcribe_audio(audio_bytes, suffix=".webm", hint=None):
         log.info('Voice transcription: discarded a likely noise hallucination (%d chars)', len(text))
         timing['discarded'] = 'hallucination'
         text = ''
+    corrected = match_script(text, language, scores)
+    if corrected != language:
+        timing['language_corrected'] = f'{language}->{corrected}'
+        language = corrected
 
     log.info(
         'Voice transcription: audio=%.1fs language=%s hint=%s confidence=%.2f chars=%d timing=%s',
